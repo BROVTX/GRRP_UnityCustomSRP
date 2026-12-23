@@ -91,9 +91,11 @@ DownloadSDKs.bat / .ps1     загрузка сторонних SDK
 
 ## Сторонние компоненты
 
-NVIDIA Streamline / DLSS, AMD FidelityFX, NVIDIA NVAPI, DirectXShaderCompiler и meshoptimizer
-(MIT) принадлежат их правообладателям и распространяются по собственным лицензиям. В этот
-репозиторий они не входят: запуская `DownloadSDKs.bat`, вы принимаете соответствующие лицензии.
+В репозитории используются FSR3Unity / FidelityFX (MIT, файлы `LICENSE.md` и `NOTICE.md` лежат в
+`Assets/GRRP/Runtime/ThirdParty/FidelityFX`) и meshoptimizer (MIT, собран в `GRRPBuilder.exe`).
+Полные тексты лицензий и список скачиваемых SDK (NVIDIA Streamline / DLSS, AMD FidelityFX SDK,
+DirectXShaderCompiler, NVAPI) — в [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Скачиваемые
+SDK в репозиторий не входят: запуская `DownloadSDKs.bat`, вы принимаете их лицензии.
 
 ## Диагностика
 
