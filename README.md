@@ -1,85 +1,87 @@
 # GRRP — Unity Custom SRP
 
-Собственный Scriptable Render Pipeline для Unity 6.3 (6000.3.19f1): GPU-driven геометрия и кластерный LOD, виртуальные тени, SDF-GI, трассировка лучей (DXR / SER), DLSS и FSR 3.1 Frame Generation.
+**English** | [Русский](README.ru.md)
 
-Репозиторий содержит только пакет пайплайна (`Assets/GRRP`), его настройки по умолчанию (`Assets/Settings`) и прекомпилированную нативную библиотеку `GRRPNative.dll`. Исходники нативной части (C++/HLSL) не публикуются, а библиотеки, которые нельзя распространять (DLSS/Streamline, FidelityFX), скачиваются скриптом.
+A custom Scriptable Render Pipeline for Unity 6.3 (6000.3.19f1): GPU-driven geometry and cluster LOD, virtual shadows, SDF-GI, ray tracing (DXR / SER), DLSS and FSR 3.1 Frame Generation.
 
-## Требования
+The repository ships only the pipeline package (`Assets/GRRP`), its default settings (`Assets/Settings`) and the prebuilt native library `GRRPNative.dll`. The native C++/HLSL sources are not published, and libraries that cannot be redistributed (DLSS/Streamline, FidelityFX) are fetched by a script.
 
-- Unity **6000.3.19f1** (Unity 6.3), новый пустой проект (шаблон 3D / Built-in, пайплайн подменяется)
-- Пакет `com.unity.render-pipelines.core` **17.3.0** (подтянет Burst, Collections, Mathematics, GPUDriven)
-- Windows 10/11 x64, GPU с поддержкой DirectX 12
-- PowerShell 5.1+ и доступ в интернет — только для первичной загрузки сторонних SDK
+## Requirements
 
-## Установка
+- Unity **6000.3.19f1** (Unity 6.3), a fresh empty project (3D / Built-in template, the pipeline is swapped in)
+- Package `com.unity.render-pipelines.core` **17.3.0** (pulls in Burst, Collections, Mathematics, GPUDriven)
+- Windows 10/11 x64, a GPU with DirectX 12 support
+- PowerShell 5.1+ and internet access — only for the initial third-party SDK download
 
-1. Клонировать репозиторий (или скачать архивом):
+## Installation
+
+1. Clone the repository (or download the archive):
 
    ```bat
    git clone https://github.com/BROVTX/GRRP_UnityCustomSRP.git
    ```
 
-2. Запустить `DownloadSDKs.bat` из корня репозитория (двойным кликом или из терминала).
-   Скрипт скачает Streamline, FidelityFX, DXC и NVAPI в `Assets/GRRP/Native~/ThirdParty`
-   и скопирует рантайм-DLL в `Assets/GRRP/Plugins/x86_64`.
+2. Run `DownloadSDKs.bat` from the repository root (double-click or from a terminal).
+   It downloads Streamline, FidelityFX, DXC and NVAPI into `Assets/GRRP/Native~/ThirdParty`
+   and copies the runtime DLLs into `Assets/GRRP/Plugins/x86_64`.
 
-3. Скопировать папки `Assets/GRRP` и `Assets/Settings` в `Assets/` своего Unity-проекта.
+3. Copy the `Assets/GRRP` and `Assets/Settings` folders into your Unity project's `Assets/`.
 
-4. Дождаться импорта и компиляции шейдеров. Назначить пайплайн:
+4. Wait for import and shader compilation. Assign the pipeline:
    - *Project Settings → Graphics → Scriptable Render Pipeline Settings* → `Assets/Settings/GRRP Asset.asset`
-   - *Project Settings → Quality* (все уровни) → тот же `GRRP Asset`
+   - *Project Settings → Quality* (every level) → the same `GRRP Asset`
    - *Project Settings → Graphics → Default Volume Profile* → `Assets/Settings/GRRP Default Volume Profile.asset`
 
-5. Сцена: создать новую сцену, камера и источник света получат настройки GRRP
-   (*Add Component → GRRP*), при необходимости добавить Volume с профилем GRRP.
+5. Scene: create a new scene; the camera and light get GRRP settings
+   (*Add Component → GRRP*). Add a Volume with a GRRP profile if needed.
 
-Проверка, что всё на месте: в консоли нет ошибок про `GRRPNative.dll`, у камеры и источников
-света появились настройки GRRP, в Volume доступны override-компоненты GRRP.
+Sanity check: no console errors about `GRRPNative.dll`, GRRP settings show up on the camera and
+lights, GRRP override components are available in the Volume.
 
-## Что делает `DownloadSDKs.bat`
+## What `DownloadSDKs.bat` does
 
-| SDK | Версия | Куда скачивается | Куда попадают DLL | Зачем |
+| SDK | Version | Downloaded to | Runtime DLLs copied to | Purpose |
 |---|---|---|---|---|
 | NVIDIA Streamline (DLSS SR/RR/FG, Reflex) | v2.14.16 | `Assets/GRRP/Native~/ThirdParty/Streamline` | `Assets/GRRP/Plugins/x86_64/sl.*.dll`, `nvngx_*.dll` | DLSS, DLSS Ray Reconstruction, DLSS Frame Generation, Reflex |
 | AMD FidelityFX SDK (FSR 3.1) | v2.4.0 | `Assets/GRRP/Native~/ThirdParty/FidelityFX` | `Assets/GRRP/Plugins/x86_64/amd_fidelityfx_*.dll` | FSR 3.1 Frame Generation |
-| Microsoft DirectXShaderCompiler | v1.10.2611 | `Assets/GRRP/Native~/ThirdParty/DXC` | — | Компиляция HLSL-ядер (нужен только для сборки нативной части) |
-| NVIDIA NVAPI | main | `Assets/GRRP/Native~/ThirdParty/NVAPI` | — | NVAPI Hardware SER (нужен только для сборки нативной части) |
+| Microsoft DirectXShaderCompiler | v1.10.2611 | `Assets/GRRP/Native~/ThirdParty/DXC` | — | HLSL kernel compilation (needed only to build the native part) |
+| NVIDIA NVAPI | main | `Assets/GRRP/Native~/ThirdParty/NVAPI` | — | NVAPI Hardware SER (needed only to build the native part) |
 
-Версии зафиксированы в `DownloadSDKs.ps1` и соответствуют той, под которую собран `GRRPNative.dll`.
-Перекачать всё заново: `DownloadSDKs.bat -Force`.
+Versions are pinned in `DownloadSDKs.ps1` and match the build of `GRRPNative.dll`.
+Force a re-download: `DownloadSDKs.bat -Force`.
 
-## Структура репозитория
+## Repository layout
 
 ```
 Assets/
-  GRRP/                     пакет пайплайна
-    Runtime/                C# рантайм: рендер-граф, компоненты, пост-обработка, compute/шейдеры-ресурсы
-    Editor/                 инспекторы, бейкеры геометрии (кластеры, SDF, RT), настройка проекта
-    CoreBridge/             связка пайплайна со сценой
-    Shaders/                поверхности Lit / LitSeparateMaps / Terrain / WindLit
-    ShaderLibrary/          HLSL-библиотеки пайплайна
-    Plugins/x86_64/         GRRPNative.dll (прекомпилированная) + .meta
-    Tools~/GRRPBuilder.exe  бейкер мешей, вызывается из редактора
-    Documentation~/         документация по фичам
-  Settings/                 дефолтные настройки пайплайна
-    GRRP Asset.asset                RP-ассет (Scriptable Render Pipeline Settings)
-    GRRP Default Volume Profile.asset  профиль Volume по умолчанию
-    GRRP Terrain.mat                материал террейна по умолчанию (ссылка из RP-ассета)
-DownloadSDKs.bat / .ps1     загрузка сторонних SDK
+  GRRP/                     pipeline package
+    Runtime/                C# runtime: render graph, components, post-processing, compute/shader resources
+    Editor/                 inspectors, geometry bakers (clusters, SDF, RT), project setup
+    CoreBridge/             pipeline-to-scene bridge
+    Shaders/                Lit / LitSeparateMaps / Terrain / WindLit surfaces
+    ShaderLibrary/          pipeline HLSL libraries
+    Plugins/x86_64/         GRRPNative.dll (prebuilt) + .meta
+    Tools~/GRRPBuilder.exe  mesh baker invoked by the editor
+    Documentation~/         feature documentation
+  Settings/                 default pipeline settings
+    GRRP Asset.asset                RP asset (Scriptable Render Pipeline Settings)
+    GRRP Default Volume Profile.asset  default Volume profile
+    GRRP Terrain.mat                default terrain material (referenced by the RP asset)
+DownloadSDKs.bat / .ps1     third-party SDK downloader
+THIRD-PARTY-NOTICES.md      bundled and downloaded third-party licenses
 ```
 
-## Чего нет в репозитории
+## What is not in the repository
 
-- `Assets/GRRP/Native~/` — исходники нативной части (`Source/*.cpp`, `Shaders/*.hlsl`,
-  `CMakeLists.txt`, `Build.ps1`, кэш сборки `Build/`). `GRRPNative.dll` поставляется
-  собранной, её исходный код закрыт.
-- `nvngx_*.dll`, `sl.*.dll`, `amd_fidelityfx_*.dll` — лицензии NVIDIA Streamline и AMD
-  FidelityFX не разрешают редистрибуцию; их кладёт `DownloadSDKs.bat`.
-- Настройки и сцены проекта (`ProjectSettings/`, `Packages/`, `Assets/Scenes/`), демо-контент
-  и тяжёлые ассеты (модели, NatureManufacture, `GRRPGenerated`, `GRRPTest`, `GRRPValidation`).
-- Кэши Unity (`Library/`, `Temp/`, `Logs/`, `*.csproj`, `*.sln`) и бэкапы архивов.
+- `Assets/GRRP/Native~/` — native sources (`Source/*.cpp`, `Shaders/*.hlsl`, `CMakeLists.txt`,
+  `Build.ps1`, `Build/` cache). `GRRPNative.dll` is shipped as a binary; its source is closed.
+- `nvngx_*.dll`, `sl.*.dll`, `amd_fidelityfx_*.dll` — NVIDIA Streamline and AMD FidelityFX
+  licenses do not allow redistribution; `DownloadSDKs.bat` fetches them.
+- Project settings and scenes (`ProjectSettings/`, `Packages/`, `Assets/Scenes/`), demo content
+  and heavy assets (models, NatureManufacture, `GRRPGenerated`, `GRRPTest`, `GRRPValidation`).
+- Unity caches (`Library/`, `Temp/`, `Logs/`, `*.csproj`, `*.sln`) and archive backups.
 
-## Документация
+## Documentation
 
 - [SDF-GI](Assets/GRRP/Documentation~/SDF-GI.md)
 - [Ray Tracing](Assets/GRRP/Documentation~/RayTracing.md)
@@ -89,18 +91,19 @@ DownloadSDKs.bat / .ps1     загрузка сторонних SDK
 - [Foliage, Raster, Wind](Assets/GRRP/Documentation~/Foliage-Raster-Wind.md)
 - [Upscaling (DLSS / FSR)](Assets/GRRP/Documentation~/Upscaling.md)
 
-## Сторонние компоненты
+## Third-party components
 
-В репозитории используются FSR3Unity / FidelityFX (MIT, файлы `LICENSE.md` и `NOTICE.md` лежат в
-`Assets/GRRP/Runtime/ThirdParty/FidelityFX`) и meshoptimizer (MIT, собран в `GRRPBuilder.exe`).
-Полные тексты лицензий и список скачиваемых SDK (NVIDIA Streamline / DLSS, AMD FidelityFX SDK,
-DirectXShaderCompiler, NVAPI) — в [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Скачиваемые
-SDK в репозиторий не входят: запуская `DownloadSDKs.bat`, вы принимаете их лицензии.
+The repository uses FSR3Unity / FidelityFX (MIT, `LICENSE.md` and `NOTICE.md` live in
+`Assets/GRRP/Runtime/ThirdParty/FidelityFX`) and meshoptimizer (MIT, compiled into
+`GRRPBuilder.exe`). Full license texts and the list of downloaded SDKs (NVIDIA Streamline / DLSS,
+AMD FidelityFX SDK, DirectXShaderCompiler, NVAPI) are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The downloaded SDKs are not part of this
+repository: by running `DownloadSDKs.bat` you accept their licenses.
 
-## Диагностика
+## Troubleshooting
 
-- **`sl.interposer.dll not found in Plugins/x86_64`, недоступны DLSS/FSR** — не запускался
-  `DownloadSDKs.bat` либо он не смог скачать SDK (проверьте лог скрипта).
-- **`GRRPNative.dll` не загружается** — убедитесь, что платформа сборки Windows x64 и GPU
-  поддерживает DirectX 12; DLL должна лежать в `Assets/GRRP/Plugins/x86_64`.
-- **Первый импорт долгий** — Unity компилирует библиотеку шейдеров, это нормально.
+- **`sl.interposer.dll not found in Plugins/x86_64`, DLSS/FSR unavailable** — `DownloadSDKs.bat`
+  was not run, or it failed to fetch an SDK (check the script output).
+- **`GRRPNative.dll` fails to load** — make sure the build target is Windows x64 and the GPU
+  supports DirectX 12; the DLL must live in `Assets/GRRP/Plugins/x86_64`.
+- **First import is slow** — Unity is compiling the shader library, this is expected.
