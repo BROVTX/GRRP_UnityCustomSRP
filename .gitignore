@@ -5,6 +5,10 @@
 # non-redistributable third-party binaries and demo content.
 # ---------------------------------------------------------------------------
 
+# --- Unity project scaffolding: this repo ships the package, not a project ---
+/Packages/
+/ProjectSettings/
+
 # --- Unity / build caches ---
 /[Ll]ibrary/
 /[Tt]emp/
@@ -71,9 +75,8 @@ crashlytics-build.properties
 /Assets/New Scene.unity*
 /Assets/New Terrain*.asset*
 /Assets/Cube.prefab*
-/Assets/Scenes/*
-!/Assets/Scenes/Blank.unity
-!/Assets/Scenes/Blank.unity.meta
+/Assets/Scenes/
+/Assets/InputSystem_Actions.inputactions*
 /Assets/.vscode/
 /Assets/*.rar
 /Assets/*.zip

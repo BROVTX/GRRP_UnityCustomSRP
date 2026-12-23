@@ -2,17 +2,18 @@
 
 Собственный Scriptable Render Pipeline для Unity 6.3 (6000.3.19f1): GPU-driven геометрия и кластерный LOD, виртуальные тени, SDF-GI, трассировка лучей (DXR / SER), DLSS и FSR 3.1 Frame Generation.
 
-В репозитории лежит сам пакет пайплайна (`Assets/GRRP`) и прекомпилированная нативная библиотека `GRRPNative.dll`. Исходники нативной части (C++/HLSL) не публикуются, а библиотеки, которые нельзя распространять (DLSS/Streamline, FidelityFX), скачиваются скриптом.
+Репозиторий содержит только пакет пайплайна (`Assets/GRRP`), его настройки по умолчанию (`Assets/Settings`) и прекомпилированную нативную библиотеку `GRRPNative.dll`. Исходники нативной части (C++/HLSL) не публикуются, а библиотеки, которые нельзя распространять (DLSS/Streamline, FidelityFX), скачиваются скриптом.
 
 ## Требования
 
-- Unity **6000.3.19f1** (Unity 6.3)
+- Unity **6000.3.19f1** (Unity 6.3), новый пустой проект (шаблон 3D / Built-in, пайплайн подменяется)
+- Пакет `com.unity.render-pipelines.core` **17.3.0** (подтянет Burst, Collections, Mathematics, GPUDriven)
 - Windows 10/11 x64, GPU с поддержкой DirectX 12
 - PowerShell 5.1+ и доступ в интернет — только для первичной загрузки сторонних SDK
 
-## Быстрый старт
+## Установка
 
-1. Клонировать репозиторий:
+1. Клонировать репозиторий (или скачать архивом):
 
    ```bat
    git clone https://github.com/BROVTX/GRRP_UnityCustomSRP.git
@@ -22,10 +23,15 @@
    Скрипт скачает Streamline, FidelityFX, DXC и NVAPI в `Assets/GRRP/Native~/ThirdParty`
    и скопирует рантайм-DLL в `Assets/GRRP/Plugins/x86_64`.
 
-3. Открыть папку репозитория в Unity 6000.3.19f1. Дождаться импорта и компиляции шейдеров.
+3. Скопировать папки `Assets/GRRP` и `Assets/Settings` в `Assets/` своего Unity-проекта.
 
-4. Открыть сцену `Assets/Scenes/Blank.unity`. Пайплайн уже назначен в
-   *Project Settings → Graphics → GRRP Asset* (`Assets/Settings/GRRP Asset.asset`).
+4. Дождаться импорта и компиляции шейдеров. Назначить пайплайн:
+   - *Project Settings → Graphics → Scriptable Render Pipeline Settings* → `Assets/Settings/GRRP Asset.asset`
+   - *Project Settings → Quality* (все уровни) → тот же `GRRP Asset`
+   - *Project Settings → Graphics → Default Volume Profile* → `Assets/Settings/GRRP Default Volume Profile.asset`
+
+5. Сцена: создать новую сцену, камера и источник света получат настройки GRRP
+   (*Add Component → GRRP*), при необходимости добавить Volume с профилем GRRP.
 
 Проверка, что всё на месте: в консоли нет ошибок про `GRRPNative.dll`, у камеры и источников
 света появились настройки GRRP, в Volume доступны override-компоненты GRRP.
@@ -55,10 +61,10 @@ Assets/
     Plugins/x86_64/         GRRPNative.dll (прекомпилированная) + .meta
     Tools~/GRRPBuilder.exe  бейкер мешей, вызывается из редактора
     Documentation~/         документация по фичам
-  Settings/                 GRRP Asset и профиль Volume по умолчанию
-  Scenes/Blank.unity        минимальная сцена
-Packages/                   manifest.json, packages-lock.json
-ProjectSettings/            настройки проекта Unity
+  Settings/                 дефолтные настройки пайплайна
+    GRRP Asset.asset                RP-ассет (Scriptable Render Pipeline Settings)
+    GRRP Default Volume Profile.asset  профиль Volume по умолчанию
+    GRRP Terrain.mat                материал террейна по умолчанию (ссылка из RP-ассета)
 DownloadSDKs.bat / .ps1     загрузка сторонних SDK
 ```
 
@@ -69,8 +75,8 @@ DownloadSDKs.bat / .ps1     загрузка сторонних SDK
   собранной, её исходный код закрыт.
 - `nvngx_*.dll`, `sl.*.dll`, `amd_fidelityfx_*.dll` — лицензии NVIDIA Streamline и AMD
   FidelityFX не разрешают редистрибуцию; их кладёт `DownloadSDKs.bat`.
-- Демо-контент и тяжёлые ассеты (модели, NatureManufacture, `GRRPGenerated`, `GRRPTest`,
-  `GRRPValidation`) — не входят в пакет.
+- Настройки и сцены проекта (`ProjectSettings/`, `Packages/`, `Assets/Scenes/`), демо-контент
+  и тяжёлые ассеты (модели, NatureManufacture, `GRRPGenerated`, `GRRPTest`, `GRRPValidation`).
 - Кэши Unity (`Library/`, `Temp/`, `Logs/`, `*.csproj`, `*.sln`) и бэкапы архивов.
 
 ## Документация
