@@ -1,0 +1,435 @@
+#pragma kernel ResetCounters
+#pragma kernel UpdateTable
+#pragma kernel InvalidateBounds
+#pragma kernel InvalidateWpoInstances
+#pragma kernel MarkPages
+#pragma kernel BuildFreeLists
+#pragma kernel AllocateFallback
+#pragma kernel AllocatePages
+#pragma kernel CollectDirtyPages
+#pragma kernel BuildMasks
+#pragma kernel PrepareClear
+#pragma kernel ClearPages
+#pragma kernel FinishPages
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Assets/GRRP/ShaderLibrary/VirtualShadowCommon.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+
+#define LIST_FREE 0u
+#define LIST_STALE 1u
+#define LIST_RECENT 2u
+#define LIST_DIRTY 3u
+#define LIST_REQUESTED_FINE 4u
+
+#define C_FREE 0u
+#define C_STALE 1u
+#define C_RECENT 2u
+#define C_TAKEN_FREE 3u
+#define C_TAKEN_STALE 4u
+#define C_TAKEN_RECENT 5u
+#define C_DIRTY 6u
+#define C_FAILED 7u
+#define C_REQUESTED 8u
+#define C_REQUESTED_FINE 9u
+#define C_TAKEN_FINE 10u
+#define C_INCOMPLETE 11u
+#define C_COUNT 16u
+
+#define STALE_FRAMES 30u
+
+RWStructuredBuffer<uint> _VsmPageTable;
+RWStructuredBuffer<uint2> _VsmPhysical;
+RWStructuredBuffer<uint> _VsmLists;
+RWStructuredBuffer<uint> _VsmPageMask;
+RWByteAddressBuffer _VsmCounters;
+RWByteAddressBuffer _VsmRasterCounters;
+RWByteAddressBuffer _VsmClearArgs;
+RWTexture2D<uint> _VsmPool;
+StructuredBuffer<float4> _VsmBounds;
+StructuredBuffer<GRRPInstance> _GRRPInstances;
+Texture2D<float> _VsmDepth;
+
+float4x4 _VsmMatrices[GRRP_VSM_MAX_LEVELS];
+float4 _VsmOrigins[GRRP_VSM_MAX_LEVELS];
+float4 _VsmLevelData[GRRP_VSM_MAX_LEVELS];
+float4x4 _VsmInvViewProj;
+float4 _VsmCamera;
+float4 _VsmSelect;
+float4 _VsmScreen;
+uint _VsmLevelCount;
+uint _VsmFallbackLevel;
+uint _VsmPoolPages;
+uint _VsmPoolPagesX;
+uint _VsmFrame;
+uint _VsmBoundsCount;
+uint _VsmInstanceCount;
+float _VsmWpoDistance;
+uint _VsmWpoInterval;
+
+uint LoadCounter(uint index) { return _VsmCounters.Load(index * 4); }
+
+uint AddCounter(uint index, uint value)
+{
+    uint previous;
+    _VsmCounters.InterlockedAdd(index * 4, value, previous);
+    return previous;
+}
+
+void PushList(uint list, uint counter, uint page)
+{
+    uint index = AddCounter(counter, 1);
+    _VsmLists[list * _VsmPoolPages + index] = page;
+}
+
+void FreeEntry(uint index, uint entry)
+{
+    uint physical = entry & GRRP_VSM_PHYSICAL_MASK;
+    if (physical < _VsmPoolPages && _VsmPhysical[physical].x == index + 1)
+        _VsmPhysical[physical] = uint2(0, 0);
+    _VsmPageTable[index] = 0;
+}
+
+int2 Origin(uint level) { return int2(_VsmOrigins[level].xy); }
+int2 PreviousOrigin(uint level) { return int2(_VsmOrigins[level].zw); }
+
+[numthreads(C_COUNT, 1, 1)]
+void ResetCounters(uint id : SV_DispatchThreadID)
+{
+    _VsmCounters.Store(id * 4, 0);
+}
+
+[numthreads(64, 1, 1)]
+void UpdateTable(uint id : SV_DispatchThreadID)
+{
+    if (id >= GRRP_VSM_MAX_LEVELS * GRRP_VSM_LEVEL_PAGES)
+        return;
+    uint level = id / GRRP_VSM_LEVEL_PAGES;
+    uint local = id - level * GRRP_VSM_LEVEL_PAGES;
+    int2 wrapped = int2(local & (GRRP_VSM_PAGES_PER_AXIS - 1u), local >> GRRP_VSM_PAGE_SHIFT);
+
+    uint entry = _VsmPageTable[id] & ~GRRP_VSM_REQUESTED;
+    if ((entry & GRRP_VSM_VALID) == 0)
+    {
+        _VsmPageTable[id] = 0;
+        return;
+    }
+
+    bool keep = level < _VsmLevelCount && _VsmLevelData[level].z < 0.5;
+    if (keep)
+    {
+        int2 current = Origin(level);
+        int2 previous = PreviousOrigin(level);
+        int2 before = previous + ((wrapped - previous) & int(GRRP_VSM_PAGES_PER_AXIS - 1u));
+        int2 after = current + ((wrapped - current) & int(GRRP_VSM_PAGES_PER_AXIS - 1u));
+        keep = all(before == after);
+    }
+    if (keep)
+        _VsmPageTable[id] = entry;
+    else
+        FreeEntry(id, entry);
+}
+
+void InvalidateSphere(uint level, float4 bounds)
+{
+    float2 texel = GRRPVsmTexelFromClip(mul(_VsmMatrices[level], float4(bounds.xyz, 1.0)));
+    float radius = bounds.w * _VsmLevelData[level].y + _VsmLevelData[level].w;
+    float2 lo = floor((texel - radius) / GRRP_VSM_PAGE_SIZE);
+    float2 hi = floor((texel + radius) / GRRP_VSM_PAGE_SIZE);
+    if (any(hi < 0.0) || any(lo > GRRP_VSM_PAGES_PER_AXIS - 1.0))
+        return;
+    int2 p0 = (int2)clamp(lo, 0.0, GRRP_VSM_PAGES_PER_AXIS - 1.0);
+    int2 p1 = (int2)clamp(hi, 0.0, GRRP_VSM_PAGES_PER_AXIS - 1.0);
+    int2 origin = Origin(level);
+    for (int y = p0.y; y <= p1.y; y++)
+    {
+        for (int x = p0.x; x <= p1.x; x++)
+        {
+            uint index = GRRPVsmEntryIndex(level, int2(x, y) + origin);
+            if ((_VsmPageTable[index] & GRRP_VSM_VALID) != 0)
+                InterlockedOr(_VsmPageTable[index], GRRP_VSM_DIRTY);
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void InvalidateBounds(uint3 id : SV_DispatchThreadID)
+{
+    uint level = id.y;
+    if (id.x >= _VsmBoundsCount || level >= _VsmLevelCount)
+        return;
+    InvalidateSphere(level, _VsmBounds[id.x]);
+}
+
+[numthreads(64, 1, 1)]
+void InvalidateWpoInstances(uint3 id : SV_DispatchThreadID)
+{
+    uint level = id.y;
+    // Never invalidate the coarse fallback level; WPO shadows only apply to fine near-camera clipmaps.
+    if (id.x >= _VsmInstanceCount || level >= _VsmFallbackLevel)
+        return;
+    if (_VsmWpoInterval > 1u && ((_VsmFrame + id.x) % _VsmWpoInterval) != 0u)
+        return;
+
+    GRRPInstance inst = _GRRPInstances[id.x];
+    uint required = GRRP_INSTANCE_ENABLED | GRRP_INSTANCE_SHADOWS | GRRP_INSTANCE_WPO;
+    if ((inst.flags & required) != required)
+        return;
+
+    float centerDist = length(inst.boundsCenter - _VsmCamera.xyz);
+    float dist = centerDist - inst.boundsRadius;
+    if (dist > _VsmWpoDistance)
+        return;
+
+    // Only invalidate clipmap levels whose footprint actually matches this instance's camera distance.
+    float halfWidth = _VsmLevelData[level].x * (GRRP_VSM_VIRTUAL_SIZE * 0.5);
+    if (level > 0u && halfWidth > max(_VsmWpoDistance * 1.5, 32.0))
+        return;
+    if (dist > halfWidth)
+        return;
+    if (level > 0u && (centerDist + inst.boundsRadius) < halfWidth * 0.25)
+        return;
+
+    InvalidateSphere(level, float4(inst.boundsCenter, inst.boundsRadius));
+}
+
+void RequestPage(uint level, int2 page)
+{
+    uint index = GRRPVsmEntryIndex(level, page);
+    if ((_VsmPageTable[index] & GRRP_VSM_REQUESTED) != 0)
+        return;
+    uint previous;
+    InterlockedOr(_VsmPageTable[index], GRRP_VSM_REQUESTED, previous);
+    if ((previous & GRRP_VSM_REQUESTED) == 0)
+        AddCounter(C_REQUESTED, 1);
+}
+
+bool RequestReceiver(uint level, float3 positionWS)
+{
+    float margin = _VsmLevelData[level].w;
+    float2 texel;
+    if (!GRRPVsmReceiverInside(mul(_VsmMatrices[level], float4(positionWS, 1.0)), margin, texel))
+        return false;
+
+    int2 origin = Origin(level);
+    int2 p0 = int2(floor((texel - margin) / GRRP_VSM_PAGE_SIZE));
+    int2 p1 = int2(floor((texel + margin) / GRRP_VSM_PAGE_SIZE));
+    RequestPage(level, p0 + origin);
+    if (p1.x != p0.x)
+        RequestPage(level, int2(p1.x, p0.y) + origin);
+    if (p1.y != p0.y)
+        RequestPage(level, int2(p0.x, p1.y) + origin);
+    if (all(p0 != p1))
+        RequestPage(level, p1 + origin);
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void MarkPages(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_VsmScreen.xy))
+        return;
+    float deviceDepth = _VsmDepth.Load(int3(id, 0));
+    if (deviceDepth <= 0.0)
+        return;
+
+    float2 uv = (float2(id) + 0.5) * _VsmScreen.zw;
+    float4 ndc = float4(uv * 2.0 - 1.0, deviceDepth, 1.0);
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    float4 world = mul(_VsmInvViewProj, ndc);
+    float3 positionWS = world.xyz / world.w;
+    float distance = length(positionWS - _VsmCamera.xyz);
+    if (distance > _VsmCamera.w)
+        return;
+
+    RequestReceiver(_VsmFallbackLevel, positionWS);
+    for (uint level = (uint)GRRPVsmSelectLevel(distance, _VsmSelect); level < _VsmFallbackLevel; level++)
+        if (RequestReceiver(level, positionWS))
+            break;
+}
+
+[numthreads(64, 1, 1)]
+void BuildFreeLists(uint id : SV_DispatchThreadID)
+{
+    if (id >= _VsmPoolPages)
+        return;
+    uint2 meta = _VsmPhysical[id];
+    if (meta.x != 0)
+    {
+        uint entry = _VsmPageTable[meta.x - 1];
+        bool owned = (entry & GRRP_VSM_VALID) != 0 && (entry & GRRP_VSM_PHYSICAL_MASK) == id;
+        if (!owned)
+        {
+            meta = uint2(0, 0);
+            _VsmPhysical[id] = meta;
+        }
+        else if ((entry & GRRP_VSM_REQUESTED) != 0)
+        {
+            _VsmPhysical[id] = uint2(meta.x, _VsmFrame);
+            if ((meta.x - 1) / GRRP_VSM_LEVEL_PAGES != _VsmFallbackLevel)
+                PushList(LIST_REQUESTED_FINE, C_REQUESTED_FINE, id);
+            return;
+        }
+        else
+        {
+            if (meta.y + STALE_FRAMES < _VsmFrame)
+                PushList(LIST_STALE, C_STALE, id);
+            else
+                PushList(LIST_RECENT, C_RECENT, id);
+            return;
+        }
+    }
+    PushList(LIST_FREE, C_FREE, id);
+}
+
+bool TakeFrom(uint list, uint available, uint taken, out uint page)
+{
+    page = 0;
+    uint index = AddCounter(taken, 1);
+    if (index >= LoadCounter(available))
+        return false;
+    page = _VsmLists[list * _VsmPoolPages + index];
+    return true;
+}
+
+void Evict(uint page)
+{
+    uint owner = _VsmPhysical[page].x;
+    if (owner != 0)
+        _VsmPageTable[owner - 1] &= GRRP_VSM_REQUESTED;
+}
+
+void AllocatePage(uint id, bool fallback)
+{
+    uint entry = _VsmPageTable[id];
+    if ((entry & GRRP_VSM_REQUESTED) == 0 || (entry & GRRP_VSM_VALID) != 0)
+        return;
+
+    uint page;
+    if (!TakeFrom(LIST_FREE, C_FREE, C_TAKEN_FREE, page))
+    {
+        bool available = TakeFrom(LIST_STALE, C_STALE, C_TAKEN_STALE, page);
+        if (!available)
+            available = TakeFrom(LIST_RECENT, C_RECENT, C_TAKEN_RECENT, page);
+        if (!available && fallback)
+            available = TakeFrom(LIST_REQUESTED_FINE, C_REQUESTED_FINE, C_TAKEN_FINE, page);
+        if (!available)
+        {
+            AddCounter(C_FAILED, 1);
+            return;
+        }
+        Evict(page);
+    }
+
+    _VsmPageTable[id] = GRRP_VSM_VALID | GRRP_VSM_DIRTY | GRRP_VSM_REQUESTED | page;
+    _VsmPhysical[page] = uint2(id + 1, _VsmFrame);
+}
+
+[numthreads(64, 1, 1)]
+void AllocateFallback(uint id : SV_DispatchThreadID)
+{
+    AllocatePage(_VsmFallbackLevel * GRRP_VSM_LEVEL_PAGES + id, true);
+}
+
+[numthreads(64, 1, 1)]
+void AllocatePages(uint id : SV_DispatchThreadID)
+{
+    if (id < _VsmFallbackLevel * GRRP_VSM_LEVEL_PAGES)
+        AllocatePage(id, false);
+}
+
+[numthreads(64, 1, 1)]
+void CollectDirtyPages(uint id : SV_DispatchThreadID)
+{
+    if (id >= _VsmPoolPages)
+        return;
+
+    uint owner = _VsmPhysical[id].x;
+    if (owner == 0)
+        return;
+    uint entry = _VsmPageTable[owner - 1];
+    const uint flags = GRRP_VSM_VALID | GRRP_VSM_REQUESTED | GRRP_VSM_DIRTY;
+    if ((entry & flags) == flags)
+        PushList(LIST_DIRTY, C_DIRTY, id);
+}
+
+[numthreads(256, 1, 1)]
+void BuildMasks(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint level = group.x;
+    uint base = level * GRRP_VSM_MASK_STRIDE;
+    int2 origin = Origin(level);
+    uint wordBase = GRRP_VSM_RASTER_PAGE_OFFSET + level * GRRP_VSM_RASTER_PAGE_WORDS;
+    for (uint i = tid; i < GRRP_VSM_RASTER_PAGE_WORDS; i += 256)
+        _VsmRasterCounters.Store((wordBase + i) * 4, 0);
+    for (uint i = tid; i < GRRP_VSM_LEVEL_PAGES; i += 256)
+    {
+        int2 page = int2(i & (GRRP_VSM_PAGES_PER_AXIS - 1u), i >> GRRP_VSM_PAGE_SHIFT);
+        uint entry = _VsmPageTable[GRRPVsmEntryIndex(level, page + origin)];
+        const uint flags = GRRP_VSM_REQUESTED | GRRP_VSM_DIRTY;
+        _VsmPageMask[base + i] = (entry & flags) == flags ? 1u : 0u;
+    }
+    DeviceMemoryBarrierWithGroupSync();
+
+    uint source = base;
+    for (uint mip = 1; mip < 8; mip++)
+    {
+        uint size = GRRP_VSM_PAGES_PER_AXIS >> mip;
+        uint sourceSize = size * 2;
+        uint destination = source + sourceSize * sourceSize;
+        for (uint j = tid; j < size * size; j += 256)
+        {
+            uint x = j % size;
+            uint y = j / size;
+            uint s = source + y * 2 * sourceSize + x * 2;
+            _VsmPageMask[destination + j] = _VsmPageMask[s] | _VsmPageMask[s + 1] | _VsmPageMask[s + sourceSize] | _VsmPageMask[s + sourceSize + 1];
+        }
+        source = destination;
+        DeviceMemoryBarrierWithGroupSync();
+    }
+}
+
+[numthreads(1, 1, 1)]
+void PrepareClear(uint id : SV_DispatchThreadID)
+{
+    _VsmClearArgs.Store3(0, uint3(min(LoadCounter(C_DIRTY), _VsmPoolPages), 1, 1));
+}
+
+[numthreads(16, 16, 1)]
+void ClearPages(uint3 group : SV_GroupID, uint2 tid : SV_GroupThreadID)
+{
+    uint page = _VsmLists[LIST_DIRTY * _VsmPoolPages + group.x];
+    uint2 origin = uint2(page % _VsmPoolPagesX, page / _VsmPoolPagesX) * GRRP_VSM_PAGE_SIZE;
+    [unroll]
+    for (uint y = 0; y < GRRP_VSM_PAGE_SIZE; y += 16)
+    {
+        [unroll]
+        for (uint x = 0; x < GRRP_VSM_PAGE_SIZE; x += 16)
+            _VsmPool[origin + tid + uint2(x, y)] = 0;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void FinishPages(uint id : SV_DispatchThreadID)
+{
+    if (id >= LoadCounter(C_DIRTY))
+        return;
+
+    uint physical = _VsmLists[LIST_DIRTY * _VsmPoolPages + id];
+    uint index = _VsmPhysical[physical].x - 1u;
+    uint level = index / GRRP_VSM_LEVEL_PAGES;
+    uint local = index % GRRP_VSM_LEVEL_PAGES;
+    int2 wrapped = int2(local & (GRRP_VSM_PAGES_PER_AXIS - 1u), local >> GRRP_VSM_PAGE_SHIFT);
+    uint2 page = (uint2)(wrapped - Origin(level)) & (GRRP_VSM_PAGES_PER_AXIS - 1u);
+    uint pageIndex = page.y * GRRP_VSM_PAGES_PER_AXIS + page.x;
+    uint word = GRRP_VSM_RASTER_PAGE_OFFSET + level * GRRP_VSM_RASTER_PAGE_WORDS + (pageIndex >> 5);
+    bool incomplete = (_VsmRasterCounters.Load(word * 4) & (1u << (pageIndex & 31u))) != 0;
+    if (incomplete || _VsmRasterCounters.Load(GRRP_VSM_RASTER_OVERFLOW * 4) != 0)
+    {
+        AddCounter(C_INCOMPLETE, 1);
+        return;
+    }
+    _VsmPageTable[index] &= ~GRRP_VSM_DIRTY;
+}

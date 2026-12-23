@@ -1,0 +1,200 @@
+#pragma kernel TerrainRoots
+#pragma kernel TerrainAdvance
+#pragma kernel TerrainNodes
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/VirtualShadowCommon.hlsl"
+
+#define T_START 0
+#define T_END 1
+#define T_WRITE 2
+#define C_VISIBLE_TERRAIN (8 + GRRP_LIST_TERRAIN)
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/ViewData.hlsl"
+
+StructuredBuffer<GRRPTerrain> _GRRPTerrains;
+StructuredBuffer<float4> _GRRPTerrainLods;
+StructuredBuffer<uint> _GRRPVsmPageMask;
+StructuredBuffer<GRRPVsmView> _GRRPVsmViews;
+
+static float4x4 gViewProj;
+static float4 gPlanes[6];
+static uint gLevel;
+static float gTexelsPerUnit;
+
+bool IsVirtualView() { return (_ViewFlags & GRRP_VIEW_VIRTUAL) != 0; }
+
+void SelectView(uint level)
+{
+    gLevel = level;
+    if (IsVirtualView())
+    {
+        GRRPVsmView view = _GRRPVsmViews[level];
+        gViewProj = view.viewProj;
+        [unroll]
+        for (uint i = 0; i < 6; i++)
+            gPlanes[i] = view.planes[i];
+        gTexelsPerUnit = view.cull.x;
+    }
+    else
+    {
+        gViewProj = _ViewProj;
+        [unroll]
+        for (uint i = 0; i < 6; i++)
+            gPlanes[i] = _Planes[i];
+        gTexelsPerUnit = 0.0;
+    }
+}
+RWByteAddressBuffer _GRRPCounters;
+RWStructuredBuffer<uint2> _GRRPVisibleOut;
+RWStructuredBuffer<uint> _GRRPVisiblePagesOut;
+RWStructuredBuffer<uint4> _TerrainNodes;
+RWByteAddressBuffer _TerrainCounters;
+RWByteAddressBuffer _TerrainArgs;
+uint _TerrainCount;
+uint _TerrainNodeCapacity;
+uint _ListCapacity;
+
+bool BoxOutsideFrustum(float3 center, float3 extents)
+{
+    [unroll]
+    for (uint i = 0; i < 6; i++)
+    {
+        float r = dot(extents, abs(gPlanes[i].xyz));
+        if (dot(gPlanes[i].xyz, center) + gPlanes[i].w < -r)
+            return true;
+    }
+    return false;
+}
+
+bool VirtualPageCull(float3 center, float3 extents)
+{
+    return IsVirtualView() && GRRPVsmPageMaskCull(_GRRPVsmPageMask, gViewProj, gLevel, gTexelsPerUnit, center, length(extents));
+}
+
+float RectDistance(float2 lo, float2 hi, float2 p)
+{
+    float2 d = max(max(lo - p, p - hi), 0.0);
+    return length(d);
+}
+
+void PushNode(uint terrain, uint x, uint y, uint lod)
+{
+    uint index;
+    _TerrainCounters.InterlockedAdd(T_WRITE * 4, 1, index);
+    if (index < _TerrainNodeCapacity)
+        _TerrainNodes[index] = uint4(terrain, x, y, lod);
+    else if (IsVirtualView())
+    {
+        uint previous;
+        _GRRPCounters.InterlockedOr(GRRP_VSM_RASTER_OVERFLOW * 4, 1u, previous);
+    }
+}
+
+void EmitPatch(uint terrain, uint x, uint y, uint lod, uint quadrants, float3 center, float3 extents)
+{
+    uint2 entry = GRRPMakeEntry(terrain | (gLevel << GRRP_VSM_LEVEL_SHIFT), GRRP_LIST_TERRAIN, x | (y << 10) | (lod << 20) | (quadrants << 24));
+    if (!IsVirtualView())
+    {
+        uint index;
+        _GRRPCounters.InterlockedAdd(C_VISIBLE_TERRAIN * 4, 1, index);
+        if (index < _ListCapacity)
+            _GRRPVisibleOut[GRRP_LIST_TERRAIN * _ListCapacity + index] = entry;
+        return;
+    }
+
+    uint2 p0, p1;
+    if (!GRRPVsmPageRect(gViewProj, gTexelsPerUnit, center, length(extents), p0, p1))
+        return;
+    GRRPVsmEmitDirtyPages(_GRRPVsmPageMask, gLevel, p0, p1, _GRRPCounters, C_VISIBLE_TERRAIN, _GRRPVisibleOut, _GRRPVisiblePagesOut,
+        GRRP_LIST_TERRAIN * _ListCapacity, _ListCapacity, entry);
+}
+
+[numthreads(64, 1, 1)]
+void TerrainRoots(uint id : SV_DispatchThreadID)
+{
+    if (id == 0)
+    {
+        _TerrainCounters.Store(T_START * 4, 0);
+        _TerrainCounters.Store(T_END * 4, 0);
+    }
+    if (id >= _TerrainCount)
+        return;
+    GRRPTerrain terrain = _GRRPTerrains[id];
+    if (terrain.resolution < 2)
+        return;
+    uint quads = terrain.resolution - 1;
+    uint rootQuads = GRRP_TERRAIN_PATCH_QUADS << terrain.maxLod;
+    uint roots = (quads + rootQuads - 1) / rootQuads;
+    uint views = IsVirtualView() ? (uint)_VsmView.x : 1u;
+    for (uint level = 0; level < views; level++)
+        for (uint y = 0; y < roots; y++)
+            for (uint x = 0; x < roots; x++)
+                PushNode(id | (level << GRRP_VSM_LEVEL_SHIFT), x, y, terrain.maxLod);
+}
+
+[numthreads(1, 1, 1)]
+void TerrainAdvance(uint id : SV_DispatchThreadID)
+{
+    uint start = _TerrainCounters.Load(T_END * 4);
+    uint end = min(_TerrainCounters.Load(T_WRITE * 4), _TerrainNodeCapacity);
+    _TerrainCounters.Store(T_START * 4, start);
+    _TerrainCounters.Store(T_END * 4, end);
+    uint count = end > start ? end - start : 0;
+    _TerrainArgs.Store3(0, uint3((count + 63) / 64, 1, 1));
+}
+
+[numthreads(64, 1, 1)]
+void TerrainNodes(uint id : SV_DispatchThreadID)
+{
+    uint start = _TerrainCounters.Load(T_START * 4);
+    uint end = _TerrainCounters.Load(T_END * 4);
+    if (start + id >= end)
+        return;
+
+    uint4 node = _TerrainNodes[start + id];
+    SelectView((node.x >> GRRP_VSM_LEVEL_SHIFT) & 0xFu);
+    node.x &= GRRP_VSM_INDEX_MASK;
+    GRRPTerrain terrain = _GRRPTerrains[node.x];
+    uint lod = node.w;
+    uint quads = terrain.resolution - 1;
+    float texelSize = terrain.size.x / float(quads);
+    uint patchQuads = GRRP_TERRAIN_PATCH_QUADS << lod;
+    if (node.y * patchQuads >= quads || node.z * patchQuads >= quads)
+        return;
+
+    float3 terrainOrigin = terrain.origin - _RasterOrigin.xyz;
+    float2 lo = terrainOrigin.xz + float2(node.y, node.z) * patchQuads * texelSize;
+    float2 hi = min(lo + patchQuads * texelSize, terrainOrigin.xz + terrain.size.xz);
+    float3 center = float3(0.5 * (lo.x + hi.x), terrainOrigin.y + terrain.size.y * 0.5, 0.5 * (lo.y + hi.y));
+    float3 extents = float3(0.5 * (hi.x - lo.x), terrain.size.y * 0.5 + 1.0, 0.5 * (hi.y - lo.y));
+    if (BoxOutsideFrustum(center, extents) || VirtualPageCull(center, extents))
+        return;
+
+    if (lod == 0)
+    {
+        EmitPatch(node.x, node.y, node.z, 0, 0xF, center, extents);
+        return;
+    }
+
+    float childRange = _GRRPTerrainLods[terrain.flags + lod - 1].z;
+    float2 origin = _ViewportSize.zw - _RasterOrigin.xz;
+    float2 half = 0.5 * (hi - lo);
+    uint drawMask = 0;
+    [unroll]
+    for (uint q = 0; q < 4; q++)
+    {
+        uint2 child = uint2(node.y * 2 + (q & 1), node.z * 2 + (q >> 1));
+        uint childQuads = GRRP_TERRAIN_PATCH_QUADS << (lod - 1);
+        if (child.x * childQuads >= quads || child.y * childQuads >= quads)
+            continue;
+        float2 childLo = lo + float2(q & 1, q >> 1) * half;
+        float2 childHi = childLo + half;
+        if (RectDistance(childLo, childHi, origin) < childRange)
+            PushNode(node.x | (gLevel << GRRP_VSM_LEVEL_SHIFT), child.x, child.y, lod - 1);
+        else
+            drawMask |= 1u << q;
+    }
+    if (drawMask != 0)
+        EmitPatch(node.x, node.y, node.z, lod, drawMask, center, extents);
+}

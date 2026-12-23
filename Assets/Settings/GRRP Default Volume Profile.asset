@@ -1,0 +1,997 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &-7354878143417368437
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: bfb84455f7244acd82b45ff6b4ff6112, type: 3}
+  m_Name: GlobalIllumination
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.GlobalIllumination
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 1
+  tracing:
+    m_OverrideState: 1
+    m_Value: 0
+  hardwareMode:
+    m_OverrideState: 0
+    m_Value: 0
+  directPixelSpacing:
+    m_OverrideState: 0
+    m_Value: 2
+  directRaysPerPixel:
+    m_OverrideState: 0
+    m_Value: 1
+  rayTracedRaysPerProbe:
+    m_OverrideState: 1
+    m_Value: 2
+  rayTracedRayLength:
+    m_OverrideState: 1
+    m_Value: 256
+  indirectSunIntensity:
+    m_OverrideState: 1
+    m_Value: 1
+  indirectSkyIntensity:
+    m_OverrideState: 1
+    m_Value: 1
+  traceDistance:
+    m_OverrideState: 1
+    m_Value: 13.5
+  meshTraceDistance:
+    m_OverrideState: 1
+    m_Value: 3
+  screenTraceDistance:
+    m_OverrideState: 1
+    m_Value: 8
+  sceneRadius:
+    m_OverrideState: 1
+    m_Value: 64
+  farFieldDistance:
+    m_OverrideState: 1
+    m_Value: 256
+  radianceCache:
+    m_OverrideState: 0
+    m_Value: 1
+  radianceCacheCellSize:
+    m_OverrideState: 0
+    m_Value: 2
+  radianceCacheStartDistance:
+    m_OverrideState: 0
+    m_Value: 8
+  radianceCacheUpdateBudget:
+    m_OverrideState: 0
+    m_Value: 48
+  directionalSH:
+    m_OverrideState: 0
+    m_Value: 1
+  surfaceCache:
+    m_OverrideState: 1
+    m_Value: 1
+  irradianceCache:
+    m_OverrideState: 1
+    m_Value: 1
+  irradianceCacheCellSize:
+    m_OverrideState: 1
+    m_Value: 0.5
+  pixelSpacing:
+    m_OverrideState: 1
+    m_Value: 2
+  probeJitter:
+    m_OverrideState: 1
+    m_Value: 0
+  raysPerProbe:
+    m_OverrideState: 1
+    m_Value: 2
+  rayMissFallback:
+    m_OverrideState: 1
+    m_Value: 0
+  rayMissBrightness:
+    m_OverrideState: 1
+    m_Value: 1
+  temporalWeight:
+    m_OverrideState: 1
+    m_Value: 0.94
+  temporalClamp:
+    m_OverrideState: 1
+    m_Value: 0.75
+  relaxedHistoryTolerance:
+    m_OverrideState: 1
+    m_Value: 3
+  relaxedHistoryFrames:
+    m_OverrideState: 1
+    m_Value: 4
+  filterRadius:
+    m_OverrideState: 1
+    m_Value: 7
+  debugView:
+    m_OverrideState: 1
+    m_Value: 0
+  debugExposure:
+    m_OverrideState: 1
+    m_Value: 3
+--- !u!114 &-5868714116532792848
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6bd486065ce11414fa40e631affc4900, type: 3}
+  m_Name: ProbeVolumesOptions
+  m_EditorClassIdentifier: Unity.RenderPipelines.Core.Runtime::UnityEngine.Rendering.ProbeVolumesOptions
+  active: 1
+  normalBias:
+    m_OverrideState: 1
+    m_Value: 0.05
+  viewBias:
+    m_OverrideState: 1
+    m_Value: 0.1
+  scaleBiasWithMinProbeDistance:
+    m_OverrideState: 1
+    m_Value: 0
+  samplingNoise:
+    m_OverrideState: 1
+    m_Value: 0.1
+  animateSamplingNoise:
+    m_OverrideState: 1
+    m_Value: 1
+  leakReductionMode:
+    m_OverrideState: 1
+    m_Value: 2
+  minValidDotProductValue:
+    m_OverrideState: 1
+    m_Value: 0.1
+  occlusionOnlyReflectionNormalization:
+    m_OverrideState: 1
+    m_Value: 1
+  intensityMultiplier:
+    m_OverrideState: 1
+    m_Value: 1
+  skyOcclusionIntensityMultiplier:
+    m_OverrideState: 1
+    m_Value: 1
+  worldOffset:
+    m_OverrideState: 1
+    m_Value: {x: 0, y: 0, z: 0}
+--- !u!114 &-5801804325193019296
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: ChromaticAberration
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:ChromaticAberration
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0
+--- !u!114 &-4845980743719859796
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8f74921b4a0d00642989fc56ca9ea103, type: 3}
+  m_Name: ChromaticAberration
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.ChromaticAberration
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0
+--- !u!114 &-4700760524399760391
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: FilmGrain
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:FilmGrain
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0.04
+  response:
+    m_OverrideState: 1
+    m_Value: 0.8
+--- !u!114 &-4204677186761264105
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b190b53b3e997d341b1bddaf1bcd1205, type: 3}
+  m_Name: Wind
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Wind
+  active: 1
+  enabled:
+    m_OverrideState: 0
+    m_Value: 1
+  direction:
+    m_OverrideState: 0
+    m_Value: 22
+  strength:
+    m_OverrideState: 0
+    m_Value: 1
+  speed:
+    m_OverrideState: 0
+    m_Value: 1
+  turbulence:
+    m_OverrideState: 0
+    m_Value: 1
+  maxDistance:
+    m_OverrideState: 0
+    m_Value: 60
+--- !u!114 &-2576229113253349477
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3e1434a097c9031499b0237d3f024eef, type: 3}
+  m_Name: RenderStatistics
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.RenderStatistics
+  active: 1
+  showInGameView:
+    m_OverrideState: 1
+    m_Value: 1
+  showInSceneView:
+    m_OverrideState: 1
+    m_Value: 0
+  scale:
+    m_OverrideState: 1
+    m_Value: 1
+  backgroundOpacity:
+    m_OverrideState: 1
+    m_Value: 0.6
+  targetFrameRate:
+    m_OverrideState: 1
+    m_Value: 60
+  updateInterval:
+    m_OverrideState: 1
+    m_Value: 0.25
+  graphLength:
+    m_OverrideState: 1
+    m_Value: 160
+  layout:
+    m_OverrideState: 1
+    m_Value:
+      entries: []
+--- !u!114 &-1975911353930276976
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: Exposure
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:Exposure
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  fixedExposure:
+    m_OverrideState: 1
+    m_Value: 0
+  compensation:
+    m_OverrideState: 1
+    m_Value: 0
+  minimumEV:
+    m_OverrideState: 1
+    m_Value: -6
+  maximumEV:
+    m_OverrideState: 1
+    m_Value: 14
+  speedUp:
+    m_OverrideState: 1
+    m_Value: 3
+  speedDown:
+    m_OverrideState: 1
+    m_Value: 1
+--- !u!114 &-1298116266981683066
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: ColorGrading
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:ColorGrading
+  active: 1
+  temperature:
+    m_OverrideState: 1
+    m_Value: 0
+  tint:
+    m_OverrideState: 1
+    m_Value: 0
+  contrast:
+    m_OverrideState: 1
+    m_Value: 0
+  saturation:
+    m_OverrideState: 1
+    m_Value: 0
+  vibrance:
+    m_OverrideState: 1
+    m_Value: 0
+  colorFilter:
+    m_OverrideState: 1
+    m_Value: {r: 1, g: 1, b: 1, a: 1}
+--- !u!114 &-1155644202723681275
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a1ceb1b09439b2f45a7034b65b003e3a, type: 3}
+  m_Name: ColorGrading
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.ColorGrading
+  active: 1
+  temperature:
+    m_OverrideState: 1
+    m_Value: 0
+  tint:
+    m_OverrideState: 1
+    m_Value: 0
+  contrast:
+    m_OverrideState: 1
+    m_Value: 0
+  saturation:
+    m_OverrideState: 1
+    m_Value: 0
+  vibrance:
+    m_OverrideState: 1
+    m_Value: 0
+  colorFilter:
+    m_OverrideState: 1
+    m_Value: {r: 1, g: 1, b: 1, a: 1}
+--- !u!114 &-1106593464042042148
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: Bloom
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:Bloom
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0.04
+  scatter:
+    m_OverrideState: 1
+    m_Value: 0.7
+  tint:
+    m_OverrideState: 1
+    m_Value: {r: 1, g: 1, b: 1, a: 1}
+--- !u!114 &-1097275738621311136
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: Fog
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:Fog
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 1
+  density:
+    m_OverrideState: 1
+    m_Value: 0.35
+  baseHeight:
+    m_OverrideState: 1
+    m_Value: 0
+  heightFalloff:
+    m_OverrideState: 1
+    m_Value: 80
+  startDistance:
+    m_OverrideState: 1
+    m_Value: 20
+  albedo:
+    m_OverrideState: 1
+    m_Value: {r: 0.62, g: 0.72, b: 0.86, a: 1}
+  anisotropy:
+    m_OverrideState: 1
+    m_Value: 0.6
+  ambient:
+    m_OverrideState: 1
+    m_Value: 1
+--- !u!114 &-845838288960247142
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: Tonemapping
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:Tonemapping
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  punch:
+    m_OverrideState: 1
+    m_Value: 0.15
+--- !u!114 &-323635654424239596
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 583b16ec6b0fbe048888e8647c8d475b, type: 3}
+  m_Name: Vignette
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Vignette
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0
+  smoothness:
+    m_OverrideState: 1
+    m_Value: 0.4
+  color:
+    m_OverrideState: 1
+    m_Value: {r: 0, g: 0, b: 0, a: 1}
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d7fd9488000d3734a9e00ee676215985, type: 3}
+  m_Name: GRRP Default Volume Profile
+  m_EditorClassIdentifier: Unity.RenderPipelines.Core.Runtime::UnityEngine.Rendering.VolumeProfile
+  components:
+  - {fileID: -5868714116532792848}
+  - {fileID: 2105621275168062669}
+  - {fileID: 2462323455879059362}
+  - {fileID: 1477868318172373314}
+  - {fileID: 8079549740294320100}
+  - {fileID: -4845980743719859796}
+  - {fileID: 5390881447033434805}
+  - {fileID: -323635654424239596}
+  - {fileID: 3908777661479101521}
+  - {fileID: -1155644202723681275}
+  - {fileID: -7354878143417368437}
+  - {fileID: 1108695829004462908}
+  - {fileID: -2576229113253349477}
+  - {fileID: 1386006579857232490}
+  - {fileID: 6555117357969298070}
+  - {fileID: 5046218430412411848}
+  - {fileID: -4204677186761264105}
+--- !u!114 &1108695829004462908
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 257de4152a3a4f4db5711568d74c94fc, type: 3}
+  m_Name: AmbientOcclusion
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.AmbientOcclusion
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 1
+  radius:
+    m_OverrideState: 1
+    m_Value: 0.5
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  halfResolution:
+    m_OverrideState: 1
+    m_Value: 1
+  slices:
+    m_OverrideState: 1
+    m_Value: 2
+  steps:
+    m_OverrideState: 1
+    m_Value: 4
+  temporalWeight:
+    m_OverrideState: 1
+    m_Value: 0.94
+  temporalClamp:
+    m_OverrideState: 1
+    m_Value: 0.25
+  filterRadius:
+    m_OverrideState: 1
+    m_Value: 1
+  debugView:
+    m_OverrideState: 1
+    m_Value: 0
+--- !u!114 &1386006579857232490
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8b6cffb901a620540913b3ed22403db0, type: 3}
+  m_Name: Clouds
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Clouds
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 0
+  coverage:
+    m_OverrideState: 1
+    m_Value: 0.45
+  density:
+    m_OverrideState: 1
+    m_Value: 1
+  baseAltitude:
+    m_OverrideState: 1
+    m_Value: 1500
+  thickness:
+    m_OverrideState: 1
+    m_Value: 1800
+  shapeSize:
+    m_OverrideState: 1
+    m_Value: 9000
+  detailSize:
+    m_OverrideState: 1
+    m_Value: 700
+  detailStrength:
+    m_OverrideState: 1
+    m_Value: 0.35
+  windDirection:
+    m_OverrideState: 1
+    m_Value: 30
+  windSpeed:
+    m_OverrideState: 1
+    m_Value: 12
+  sunIntensity:
+    m_OverrideState: 1
+    m_Value: 1
+  ambientIntensity:
+    m_OverrideState: 1
+    m_Value: 1
+  silverLining:
+    m_OverrideState: 1
+    m_Value: 0.6
+  affectLighting:
+    m_OverrideState: 1
+    m_Value: 1
+  shadowStrength:
+    m_OverrideState: 1
+    m_Value: 0.9
+  shadowDistance:
+    m_OverrideState: 1
+    m_Value: 8000
+  ambientDimming:
+    m_OverrideState: 1
+    m_Value: 0.5
+  steps:
+    m_OverrideState: 1
+    m_Value: 48
+  maxDistance:
+    m_OverrideState: 1
+    m_Value: 40000
+--- !u!114 &1477868318172373314
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3528e4034804ebd4594fcd2d097536a3, type: 3}
+  m_Name: Tonemapping
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Tonemapping
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  punch:
+    m_OverrideState: 1
+    m_Value: 0.15
+--- !u!114 &2105621275168062669
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 9969ec467bbaa254cafcdb65a2d03b48, type: 3}
+  m_Name: Sky
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Sky
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  intensity:
+    m_OverrideState: 1
+    m_Value: 1
+  altitude:
+    m_OverrideState: 1
+    m_Value: 200
+  groundAlbedo:
+    m_OverrideState: 1
+    m_Value: 0.25
+  sunSize:
+    m_OverrideState: 1
+    m_Value: 1
+  atmosphericSunColor:
+    m_OverrideState: 1
+    m_Value: 1
+--- !u!114 &2462323455879059362
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: fd83a4733abb79648adad09911cae49b, type: 3}
+  m_Name: Bloom
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Bloom
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0.04
+  threshold:
+    m_OverrideState: 1
+    m_Value: 0
+  scatter:
+    m_OverrideState: 1
+    m_Value: 0.7
+  tint:
+    m_OverrideState: 1
+    m_Value: {r: 1, g: 1, b: 1, a: 1}
+--- !u!114 &3908777661479101521
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: efb966afbc7099b4f81714224b40f999, type: 3}
+  m_Name: Exposure
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Exposure
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  fixedExposure:
+    m_OverrideState: 1
+    m_Value: 0
+  compensation:
+    m_OverrideState: 1
+    m_Value: 0
+  minimumEV:
+    m_OverrideState: 1
+    m_Value: -6
+  maximumEV:
+    m_OverrideState: 1
+    m_Value: 14
+  speedUp:
+    m_OverrideState: 1
+    m_Value: 3
+  speedDown:
+    m_OverrideState: 1
+    m_Value: 1
+--- !u!114 &5046218430412411848
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 65b873ac2df35c104e7a9b92ed816d8f, type: 3}
+  m_Name: PathTracing
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.PathTracing
+  active: 1
+  enabled:
+    m_OverrideState: 0
+    m_Value: 0
+  samplesPerPixel:
+    m_OverrideState: 0
+    m_Value: 1
+  maxBounces:
+    m_OverrideState: 0
+    m_Value: 3
+  maxRayDistance:
+    m_OverrideState: 0
+    m_Value: 512
+  sunAngularDiameter:
+    m_OverrideState: 0
+    m_Value: 0.53
+  indirectIntensity:
+    m_OverrideState: 0
+    m_Value: 1
+  skyIntensity:
+    m_OverrideState: 0
+    m_Value: 1
+  emissiveIntensity:
+    m_OverrideState: 0
+    m_Value: 1
+  fireflyClamp:
+    m_OverrideState: 0
+    m_Value: 16
+  russianRouletteBounce:
+    m_OverrideState: 0
+    m_Value: 2
+  useGBufferPrimary:
+    m_OverrideState: 0
+    m_Value: 1
+  denoise:
+    m_OverrideState: 0
+    m_Value: 1
+  temporalAccumulation:
+    m_OverrideState: 0
+    m_Value: 1
+  temporalWeight:
+    m_OverrideState: 0
+    m_Value: 0.92
+  specularTemporalWeight:
+    m_OverrideState: 0
+    m_Value: 0.88
+  temporalClamp:
+    m_OverrideState: 0
+    m_Value: 0.45
+  disocclusionSensitivity:
+    m_OverrideState: 0
+    m_Value: 1
+  foliageDisocclusionRelax:
+    m_OverrideState: 0
+    m_Value: 2.5
+  fireflySuppression:
+    m_OverrideState: 0
+    m_Value: 1
+  historyFix:
+    m_OverrideState: 0
+    m_Value: 1
+  historyFixFrames:
+    m_OverrideState: 0
+    m_Value: 4
+  spatialIterations:
+    m_OverrideState: 0
+    m_Value: 5
+  spatialRadiusScale:
+    m_OverrideState: 0
+    m_Value: 1
+  atrousSigmaLuminance:
+    m_OverrideState: 0
+    m_Value: 1.8
+  atrousSigmaNormal:
+    m_OverrideState: 0
+    m_Value: 64
+  atrousSigmaDepth:
+    m_OverrideState: 0
+    m_Value: 1.5
+  specularFilterStrength:
+    m_OverrideState: 0
+    m_Value: 0.85
+  staticAccumulation:
+    m_OverrideState: 0
+    m_Value: 1
+  maxAccumulatedSamples:
+    m_OverrideState: 0
+    m_Value: 256
+  debugView:
+    m_OverrideState: 0
+    m_Value: 0
+--- !u!114 &5390881447033434805
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: fd2a4743398a8f94592aab471d1446fe, type: 3}
+  m_Name: FilmGrain
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.FilmGrain
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0
+  response:
+    m_OverrideState: 1
+    m_Value: 0.8
+--- !u!114 &6555117357969298070
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 9aee56428d78cf44c9f4337497988b2c, type: 3}
+  m_Name: Reflections
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Reflections
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 0
+  tracing:
+    m_OverrideState: 1
+    m_Value: 1
+  useScreenSpace:
+    m_OverrideState: 1
+    m_Value: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 1
+  maxRoughness:
+    m_OverrideState: 1
+    m_Value: 0.6
+  traceDistance:
+    m_OverrideState: 1
+    m_Value: 200
+  screenTraceDistance:
+    m_OverrideState: 1
+    m_Value: 60
+  screenSteps:
+    m_OverrideState: 1
+    m_Value: 96
+  screenThickness:
+    m_OverrideState: 1
+    m_Value: 0.25
+  meshTraceDistance:
+    m_OverrideState: 1
+    m_Value: 12
+  halfResolution:
+    m_OverrideState: 1
+    m_Value: 1
+  quarterResolution:
+    m_OverrideState: 0
+    m_Value: 0
+  temporalWeight:
+    m_OverrideState: 1
+    m_Value: 0.92
+  temporalClamp:
+    m_OverrideState: 1
+    m_Value: 1
+  suppressFireflies:
+    m_OverrideState: 0
+    m_Value: 1
+  filterRadius:
+    m_OverrideState: 1
+    m_Value: 2
+  filterIterations:
+    m_OverrideState: 0
+    m_Value: 5
+  debugView:
+    m_OverrideState: 1
+    m_Value: 0
+--- !u!114 &6945173716505847892
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 0}
+  m_Name: Vignette
+  m_EditorClassIdentifier: GRRP.Runtime:GRRP:Vignette
+  active: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0.18
+  smoothness:
+    m_OverrideState: 1
+    m_Value: 0.4
+  color:
+    m_OverrideState: 1
+    m_Value: {r: 0, g: 0, b: 0, a: 1}
+--- !u!114 &8079549740294320100
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: e0f295389ae709148a70a3810eb3607d, type: 3}
+  m_Name: Fog
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.Fog
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 0
+  volumetric:
+    m_OverrideState: 1
+    m_Value: 1
+  volumetricDistance:
+    m_OverrideState: 1
+    m_Value: 200
+  tileSize:
+    m_OverrideState: 1
+    m_Value: 16
+  depthSlices:
+    m_OverrideState: 1
+    m_Value: 32
+  density:
+    m_OverrideState: 1
+    m_Value: 0.6
+  baseHeight:
+    m_OverrideState: 1
+    m_Value: 0
+  heightFalloff:
+    m_OverrideState: 1
+    m_Value: 80
+  startDistance:
+    m_OverrideState: 1
+    m_Value: 20
+  albedo:
+    m_OverrideState: 1
+    m_Value: {r: 0.62, g: 0.72, b: 0.86, a: 1}
+  anisotropy:
+    m_OverrideState: 1
+    m_Value: 0.6
+  ambient:
+    m_OverrideState: 1
+    m_Value: 1

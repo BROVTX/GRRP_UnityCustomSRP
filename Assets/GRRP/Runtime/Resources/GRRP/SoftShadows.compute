@@ -1,0 +1,218 @@
+#pragma kernel SampleShadows
+#pragma kernel Temporal
+#pragma kernel Filter
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/SoftShadow.hlsl"
+#include "Assets/GRRP/ShaderLibrary/SoftShadowMap.hlsl"
+
+Texture2D<float> _GRRPDepth;
+Texture2D<float4> _GRRPGBuffer1, _GRRPGBuffer2;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float4> _SoftShadowInput, _SoftShadowPrevious, _SoftShadowPreviousGuide;
+RWTexture2D<float4> _SoftShadowOutput, _SoftShadowGuideOutput;
+float4 _GRRPMainLightDirection;
+float4 _SoftShadowHistory; // jitter delta, temporal weight, clamp strength
+float4 _SoftShadowCameraDelta;
+
+float2 ShadowNoise(uint2 p)
+{
+    uint hash = p.x * 0x7feb352du + p.y * 0x846ca68bu;
+    hash ^= hash >> 16;
+    hash *= 0x27d4eb2du;
+    return frac(float2(hash & 65535u, hash >> 16) / 65536.0 + GRRPFrameIndex() * float2(0.754877666, 0.569840296));
+}
+
+[numthreads(8, 8, 1)]
+void SampleShadows(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_SoftShadowSize.xy)) return;
+    uint stride = (uint)_SoftShadowParams.x;
+    uint2 start = id * stride;
+    uint2 limit = (uint2)_GRRPScreenSize.xy - 1u;
+    uint2 pixel = min(start + stride / 2u, limit);
+    float depth = _GRRPDepth[pixel];
+    // Even strides have no center pixel: pick among the central 2x2 block, which is symmetric
+    // around the tile center that GRRPScreenGridCoord assumes.
+    if ((stride & 1u) == 0u)
+    {
+        [unroll]
+        for (uint i = 0; i < 3; i++)
+        {
+            uint2 p = min(start + stride / 2u - 1u + uint2(i & 1u, i >> 1u), limit);
+            float candidate = _GRRPDepth[p];
+            if (candidate > depth)
+            {
+                depth = candidate;
+                pixel = p;
+            }
+        }
+    }
+    float4 guide = 0.0;
+    float4 sampleValue = float4(1.0, 0.0, 0.0, 0.0);
+    if (depth > 0.0)
+    {
+        uint shading = (uint)round(_GRRPGBuffer2[pixel].a * 255.0);
+        if (shading != GRRP_SHADING_NONE && shading != GRRP_SHADING_UNLIT)
+        {
+            float3 position = GRRPReconstructWorldPosition((pixel + 0.5) * _GRRPScreenSize.zw, depth);
+            float2 encoded = _GRRPGBuffer1[pixel].rg;
+            float3 n = GRRPDecodeNormal(encoded);
+            float3 light = _GRRPMainLightDirection.xyz;
+            GRRPSoftShadowTile tile;
+            if ((shading == GRRP_SHADING_FOLIAGE || dot(n, light) > 0.0) &&
+                GRRPSelectSoftShadowTile(position, n, light, tile))
+            {
+                float packed = GRRPPackScreenGuide(encoded, pixel - start);
+                if (shading == GRRP_SHADING_FOLIAGE) packed += (float)(1u << 22);
+                guide = float4(position - _WorldSpaceCameraPos, packed);
+                sampleValue = float4(GRRPEvaluateSoftShadow(tile, _SoftShadowParams.y, _SoftShadowParams.z, ShadowNoise(id)), 1.0, 0.0);
+            }
+        }
+    }
+    _SoftShadowGuideOutput[id] = guide;
+    _SoftShadowOutput[id] = sampleValue;
+}
+
+void GatherShadowHistory(int2 p, float3 n, float3 position, float tolerance, bool foliage, float spatial,
+                         inout float3 sum, inout float total)
+{
+    if (spatial <= 0 || any(p < 0) || any(p >= (int2)_SoftShadowSize.xy)) return;
+    float weight = spatial * SoftShadowWeight(n, position, _SoftShadowPreviousGuide[p], tolerance, foliage);
+    if (weight <= 0.0) return;
+    float3 value = _SoftShadowPrevious[p].xyz;
+    if (value.z < 1.0) return;
+    sum += value * weight;
+    total += weight;
+}
+
+float ShadowClamp(int2 center, float3 n, float3 position, float tolerance, bool foliage, float history)
+{
+    float total = 0.0, mean = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 p = center + int2(x, y);
+            if (any(p < 0) || any(p >= (int2)_SoftShadowSize.xy)) continue;
+            float weight = SoftShadowWeight(n, position, _SoftShadowGuide[p], tolerance, foliage);
+            mean += weight * _SoftShadowInput[p].x;
+            total += weight;
+        }
+    if (total < 2.5) return history;
+    mean /= total;
+    float band = 0.07 + 2.0 * sqrt(saturate(mean * (1.0 - mean)));
+    return lerp(history, clamp(history, mean - band, mean + band), _SoftShadowHistory.w * saturate((total - 2.5) / 3.0));
+}
+
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_SoftShadowSize.xy)) return;
+    float4 guide = _SoftShadowGuide[id];
+    float4 current = _SoftShadowInput[id];
+    float4 result = current;
+    if (guide.w > 0.0 && _SoftShadowHistory.z > 0.0)
+    {
+        uint2 pixel = id * (uint)_SoftShadowParams.x + GRRPScreenGuideOffset(guide.w);
+        float2 uv = GRRPReprojectScreenPixel(pixel, _GRRPVelocity[pixel], _SoftShadowHistory.xy);
+        if (all(uv >= 0) && all(uv < 1))
+        {
+            float2 grid = GRRPScreenGridCoord(uv * _GRRPScreenSize.xy - 0.5, _SoftShadowSize.xy, _SoftShadowParams.x);
+            int2 base = (int2)floor(grid);
+            float2 fraction = frac(grid);
+            float3 n = GRRPUnpackScreenNormal(guide.w);
+            bool foliage = SoftShadowFoliage(guide.w);
+            float3 expected = guide.xyz + _SoftShadowCameraDelta.xyz;
+            float tolerance = SoftShadowFootprint(guide.xyz) * _SoftShadowParams.x * 1.25;
+            float3 sum = 0.0;
+            float total = 0.0;
+            [unroll]
+            for (int i = 0; i < 4; i++)
+            {
+                int2 offset = int2(i & 1, i >> 1);
+                float2 w = lerp(1.0 - fraction, fraction, float2(offset));
+                GatherShadowHistory(base + offset, n, expected, tolerance, foliage, w.x * w.y, sum, total);
+            }
+            if (total < 0.1)
+            {
+                int2 center = (int2)round(grid);
+                [unroll]
+                for (int y = -1; y <= 1; y++)
+                    [unroll]
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        int2 p = center + int2(x, y);
+                        float2 delta = p - grid;
+                        GatherShadowHistory(p, n, expected, tolerance, foliage, rcp(1 + 3 * dot(delta, delta)), sum, total);
+                    }
+            }
+            if (total > 0.04)
+            {
+                float3 history = sum / total;
+                if (_SoftShadowHistory.w > 0.0 && history.z >= 4.0)
+                    history.x = ShadowClamp(id, n, guide.xyz, tolerance, foliage, history.x);
+                result.z = min(history.z + 1.0, 128.0);
+                float weight = min(_SoftShadowHistory.z, 1.0 - rcp(result.z));
+                float blocker = current.y > 0.0 ? current.y : history.y;
+                if (blocker > 0.0)
+                {
+                    float contact = blocker * _SoftShadowParams.z / SoftShadowFootprint(guide.xyz);
+                    weight *= lerp(0.3, 1.0, saturate(contact));
+                }
+                result.x = lerp(current.x, history.x, weight);
+                // A lit sample can still carry a nearby blocker from the search.
+                result.y = current.y > 0.0 ? current.y : (result.x < 0.98 ? history.y : 0.0);
+                result.w = weight;
+            }
+        }
+    }
+    _SoftShadowOutput[id] = result;
+}
+
+[numthreads(8, 8, 1)]
+void Filter(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_SoftShadowSize.xy)) return;
+    float4 guide = _SoftShadowGuide[id];
+    float4 center = _SoftShadowInput[id];
+    float footprint = SoftShadowFootprint(guide.xyz);
+    float penumbra = min(_SoftShadowParams.w, center.y * _SoftShadowParams.z / footprint) / _SoftShadowParams.x;
+    if (guide.w > 0.0 && penumbra >= 0.85)
+    {
+        float3 n = GRRPUnpackScreenNormal(guide.w);
+        bool foliage = SoftShadowFoliage(guide.w);
+        float tolerance = footprint * _SoftShadowParams.x * 1.25;
+        float sum = 4.0 * center.x, total = 4.0;
+        int step = max(1, (int)round(penumbra));
+        // The penumbra has a world-space width. On surfaces seen at a grazing angle a screen
+        // step covers a long distance along the slope, so neighbors are weighted by their
+        // distance on the surface rather than in pixels. This also rejects depth discontinuities.
+        float penumbraWorld = center.y * _SoftShadowParams.z;
+        float reach = 1.5 * penumbraWorld + footprint * _SoftShadowParams.x;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                if (x == 0 && y == 0) continue;
+                int2 p = (int2)id + int2(x, y) * step;
+                if (any(p < 0) || any(p >= (int2)_SoftShadowSize.xy)) continue;
+                float4 value = _SoftShadowInput[p];
+                float4 neighbor = _SoftShadowGuide[p];
+                float weight = SoftShadowWeight(n, guide.xyz, neighbor, tolerance, foliage);
+                float3 delta = neighbor.xyz - guide.xyz;
+                weight *= saturate(1.0 - dot(delta, delta) / (reach * reach));
+                float neighborPenumbra = value.y * _SoftShadowParams.z / (footprint * _SoftShadowParams.x);
+                if (value.y > 0.0)
+                    weight *= saturate(neighborPenumbra / max(1.0, penumbra * 0.5));
+                weight *= x == 0 || y == 0 ? 2.0 : 1.0;
+                sum += weight * value.x;
+                total += weight;
+            }
+        center.x = sum / total;
+    }
+    _SoftShadowOutput[id] = center;
+}

@@ -1,0 +1,100 @@
+#pragma kernel SampleShadows
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/SoftShadow.hlsl"
+#include "Assets/GRRP/ShaderLibrary/RayTracing.hlsl"
+
+Texture2D<float> _GRRPDepth;
+Texture2D<float4> _GRRPGBuffer1, _GRRPGBuffer2;
+RWTexture2D<float4> _SoftShadowOutput, _SoftShadowGuideOutput;
+float4 _GRRPMainLightDirection;
+float4 _SoftShadowRayTracing; // rays per pixel, maximum distance
+
+float2 ShadowNoise(uint2 p, uint sampleIndex)
+{
+    uint hash = p.x * 0x7feb352du + p.y * 0x846ca68bu;
+    hash ^= hash >> 16;
+    hash *= 0x27d4eb2du;
+    float2 base = float2(hash & 65535u, hash >> 16) / 65536.0;
+    return frac(base + (GRRPFrameIndex() * 64u + sampleIndex) * float2(0.754877666, 0.569840296));
+}
+
+// Uniform direction inside the cone of the sun disk.
+float3 SunDiskDirection(float3 light, float tangent, float2 u)
+{
+    float3 t = normalize(cross(abs(light.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), light));
+    float3 b = cross(light, t);
+    float r = sqrt(u.x) * tangent;
+    float phi = 2.0 * PI * u.y;
+    return normalize(light + (t * cos(phi) + b * sin(phi)) * r);
+}
+
+[numthreads(8, 8, 1)]
+void SampleShadows(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_SoftShadowSize.xy)) return;
+    uint stride = (uint)_SoftShadowParams.x;
+    uint2 start = id * stride;
+    uint2 limit = (uint2)_GRRPScreenSize.xy - 1u;
+    uint2 pixel = min(start + stride / 2u, limit);
+    float depth = _GRRPDepth[pixel];
+    // Even strides have no center pixel: pick among the central 2x2 block, which is symmetric
+    // around the tile center that GRRPScreenGridCoord assumes.
+    if ((stride & 1u) == 0u)
+    {
+        [unroll]
+        for (uint i = 0; i < 3; i++)
+        {
+            uint2 p = min(start + stride / 2u - 1u + uint2(i & 1u, i >> 1u), limit);
+            float candidate = _GRRPDepth[p];
+            if (candidate > depth)
+            {
+                depth = candidate;
+                pixel = p;
+            }
+        }
+    }
+    float4 guide = 0.0;
+    float4 sampleValue = float4(1.0, 0.0, 0.0, 0.0);
+    if (depth > 0.0)
+    {
+        uint shading = (uint)round(_GRRPGBuffer2[pixel].a * 255.0);
+        float3 light = _GRRPMainLightDirection.xyz;
+        float2 encoded = _GRRPGBuffer1[pixel].rg;
+        float3 n = GRRPDecodeNormal(encoded);
+        bool foliage = shading == GRRP_SHADING_FOLIAGE;
+        if (shading != GRRP_SHADING_NONE && shading != GRRP_SHADING_UNLIT && (foliage || dot(n, light) > 0.0))
+        {
+            float3 position = GRRPReconstructWorldPosition((pixel + 0.5) * _GRRPScreenSize.zw, depth);
+            float3 relative = position - _WorldSpaceCameraPos;
+            float packed = GRRPPackScreenGuide(encoded, pixel - start);
+            if (foliage) packed += (float)(1u << 22);
+            guide = float4(relative, packed);
+
+            // Offset along the side that faces the light; depth precision grows with distance.
+            float3 facing = dot(n, light) >= 0.0 ? n : -n;
+            float3 origin = GRRPRtShadowOrigin(position, facing, SoftShadowFootprint(relative));
+            uint rays = max(1u, (uint)_SoftShadowRayTracing.x);
+            float visible = 0.0, blockerSum = 0.0, blocked = 0.0;
+            [loop]
+            for (uint r = 0; r < rays; r++)
+            {
+                float3 direction = SunDiskDirection(light, _SoftShadowParams.z, ShadowNoise(id, r));
+                float blocker;
+                if (GRRPRtTraceOcclusion(origin, direction, 0.0, _SoftShadowRayTracing.y, GRRP_RT_MASK_SHADOW, blocker))
+                {
+                    blockerSum += blocker;
+                    blocked += 1.0;
+                }
+                else
+                    visible += 1.0;
+            }
+            sampleValue = float4(visible / rays, blocked > 0.0 ? blockerSum / blocked : 0.0, 1.0, 0.0);
+        }
+    }
+    _SoftShadowGuideOutput[id] = guide;
+    _SoftShadowOutput[id] = sampleValue;
+}

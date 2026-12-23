@@ -1,0 +1,492 @@
+#pragma kernel SampleLocalLights
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/RayTracing.hlsl"
+#include "Assets/GRRP/ShaderLibrary/LocalLightsRayTraced.hlsl"
+
+#define RT_TILE 8
+
+Texture2D<float> _GRRPDepth;
+Texture2D<float4> _GRRPGBuffer0, _GRRPGBuffer1, _GRRPGBuffer2;
+RWTexture2D<float4> _LocalRtVisibilityOut;
+RWTexture2D<float4> _LocalRtSpecVisibilityOut;
+RWTexture2D<float4> _LocalRtGuideOut;
+RWTexture2D<float> _LocalRtPenumbraOut;
+float4 _LocalRtSampling;
+
+groupshared uint gsMinDepth;
+groupshared uint gsMaxDepth;
+groupshared uint gsDepthMask;
+groupshared uint gsLocalCount;
+groupshared uint gsGlobalCount;
+groupshared GRRPTileFrustum gsFrustum;
+groupshared uint gsLocalLights[GRRP_MAX_LIGHTS_PER_TILE];
+groupshared uint gsGlobalLights[GRRP_MAX_LIGHTS_PER_TILE];
+
+float2 LocalRtNoise(uint2 p, uint sampleIndex)
+{
+    uint hash = p.x * 0x7feb352du + p.y * 0x846ca68bu;
+    hash ^= hash >> 16;
+    hash *= 0x27d4eb2du;
+    float2 base = float2(hash & 65535u, hash >> 16) / 65536.0;
+    return frac(base + (GRRPFrameIndex() * 64u + sampleIndex) * float2(0.754877666, 0.569840296));
+}
+
+float LocalRtLuminance(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 LocalRtComputeRatio(float3 shadowed, float3 unshadowed, float unshadowedLum)
+{
+    float scalarVis = saturate(LocalRtLuminance(shadowed) / unshadowedLum);
+    float3 rawRatio = shadowed / max(unshadowed, 1e-6);
+    float3 channelTrust = saturate(unshadowed / max(unshadowedLum * 0.05, 1e-6));
+    return LocalRtSanitizeRatio(lerp(scalarVis.xxx, rawRatio, channelTrust));
+}
+
+float LightEmitterRadius(GRRPPunctualLight light)
+{
+    if (light.sourceRadius <= 0.0)
+        return 0.0;
+    uint shape = light.flags & GRRP_LIGHT_SHAPE_MASK;
+    if (shape == GRRP_LIGHT_RECTANGLE)
+        return max(light.areaHalfWidth, light.areaHalfHeight);
+    if (shape == GRRP_LIGHT_DISC)
+        return light.areaHalfWidth;
+    return light.sourceRadius;
+}
+
+float3 SampleLightTarget(GRRPPunctualLight light, float3 origin, float2 u)
+{
+    uint shape = light.flags & GRRP_LIGHT_SHAPE_MASK;
+    if (light.sourceRadius <= 0.0)
+        return light.position;
+    if (shape == GRRP_LIGHT_RECTANGLE)
+    {
+        float2 p = (u * 2.0 - 1.0) * float2(light.areaHalfWidth, light.areaHalfHeight);
+        return light.position + light.areaRight * p.x + light.areaUp * p.y;
+    }
+    if (shape == GRRP_LIGHT_DISC)
+    {
+        float r = sqrt(u.x) * light.areaHalfWidth;
+        float phi = 2.0 * PI * u.y;
+        return light.position + light.areaRight * (cos(phi) * r) + light.areaUp * (sin(phi) * r);
+    }
+    float3 toLight = light.position - origin;
+    float dist = max(length(toLight), 1e-4);
+    float3 dir = toLight / dist;
+    float3 t = normalize(cross(abs(dir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), dir));
+    float3 b = cross(dir, t);
+    float r = sqrt(u.x) * min(light.sourceRadius, dist * 0.9);
+    float phi = 2.0 * PI * u.y;
+    return light.position + (t * cos(phi) + b * sin(phi)) * r;
+}
+
+float TraceLightVisibility(GRRPPunctualLight light, float3 position, float3 n, float footprint, float2 u, out float penumbraWorld)
+{
+    penumbraWorld = -1.0;
+    float strength = GRRPLightShadowStrength(light);
+    if (strength <= 0.0)
+        return 1.0;
+    float3 toCenter = light.position - position;
+    float3 facing = dot(n, toCenter) >= 0.0 ? n : -n;
+    float3 origin = GRRPRtShadowOrigin(position, facing, footprint);
+    float3 target = SampleLightTarget(light, origin, u);
+    float3 delta = target - origin;
+    float dist = length(delta);
+    if (dist <= 0.015)
+        return 1.0;
+    float3 dir = delta / dist;
+    float blocker;
+    bool occluded = GRRPRtTraceOcclusion(origin, dir, 0.0, dist - 0.01, GRRP_RT_MASK_SHADOW, blocker);
+    if (occluded)
+    {
+        float emitterRadius = LightEmitterRadius(light);
+        penumbraWorld = emitterRadius > 0.0 ? min(emitterRadius * blocker / max(dist - blocker, 0.01), LOCAL_RT_MAX_PENUMBRA) : 0.0;
+        return 1.0 - strength;
+    }
+    return 1.0;
+}
+
+[numthreads(RT_TILE, RT_TILE, 1)]
+void SampleLocalLights(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint2 group : SV_GroupID)
+{
+    float3 camRight = UNITY_MATRIX_V[0].xyz;
+    float3 camUp = UNITY_MATRIX_V[1].xyz;
+    float3 camForward = -UNITY_MATRIX_V[2].xyz;
+    bool isOrtho = unity_OrthoParams.w > 0.5;
+    uint stride = max(1u, (uint)_LocalRtParams.x);
+    if (index == 0u)
+    {
+        gsMinDepth = 0x7F7FFFFFu;
+        gsMaxDepth = 0u;
+        gsDepthMask = 0u;
+        gsLocalCount = 0u;
+        gsGlobalCount = 0u;
+        float2 tileMin = float2(group * RT_TILE * stride) * _GRRPScreenSize.zw;
+        float2 tileMax = min(float2((group * RT_TILE + RT_TILE) * stride) * _GRRPScreenSize.zw, 1.0);
+        gsFrustum = GRRPComputeTileFrustum(tileMin, tileMax, camRight, camUp, camForward, isOrtho);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    bool inside = all(id < (uint2)_LocalRtSize.xy);
+    uint2 start = id * stride;
+    uint2 limit = (uint2)_GRRPScreenSize.xy - 1u;
+    uint2 phase = GRRPScreenTilePhase(GRRPFrameIndex(), stride);
+    uint2 pixel = min(start + phase, limit);
+    float depth = inside ? _GRRPDepth[pixel] : 0.0;
+
+    float3 relPos = depth > 0.0 ? GRRPReconstructCameraRelativePosition((pixel + 0.5) * _GRRPScreenSize.zw, depth) : 0.0;
+    float viewDepth = depth > 0.0 ? max(dot(relPos, camForward), 1e-4) : 0.0;
+    if (depth > 0.0)
+    {
+        InterlockedMin(gsMinDepth, asuint(viewDepth));
+        InterlockedMax(gsMaxDepth, asuint(viewDepth));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint lightCount = (uint)_GRRPLightCounts.x;
+    uint lightStart = (uint)_GRRPLightCounts.z;
+    if (lightStart < lightCount && gsMaxDepth > 0u)
+    {
+        float minDepth = asfloat(gsMinDepth);
+        float maxDepth = asfloat(gsMaxDepth);
+        float invDepthRange = 32.0 / max(maxDepth - minDepth, 1e-4);
+        if (depth > 0.0)
+            InterlockedOr(gsDepthMask, GRRPDepthSliceBit(viewDepth, minDepth, invDepthRange));
+        GroupMemoryBarrierWithGroupSync();
+
+        uint tileDepthMask = gsDepthMask;
+        GRRPTileFrustum frustum = gsFrustum;
+        for (uint l = lightStart + index; l < lightCount; l += RT_TILE * RT_TILE)
+        {
+            GRRPPunctualLight light = _GRRPPunctualLights[l];
+            uint rtFlags = light.flags & GRRP_LIGHT_RT_MASK;
+            if (rtFlags == 0u)
+                continue;
+            if (!GRRPTestLightTile(light, frustum, camRight, camUp, camForward, isOrtho, minDepth, maxDepth, invDepthRange, tileDepthMask))
+                continue;
+            if ((rtFlags & GRRP_LIGHT_RT_LOCAL) != 0u)
+            {
+                uint slot;
+                InterlockedAdd(gsLocalCount, 1u, slot);
+                if (slot < GRRP_MAX_LIGHTS_PER_TILE)
+                    gsLocalLights[slot] = l;
+            }
+            else if ((rtFlags & GRRP_LIGHT_RT_GLOBAL) != 0u)
+            {
+                uint slot;
+                InterlockedAdd(gsGlobalCount, 1u, slot);
+                if (slot < GRRP_MAX_LIGHTS_PER_TILE)
+                    gsGlobalLights[slot] = l;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!inside)
+        return;
+
+    float4 guide = 0.0;
+    float4 outVisibility = float4(0.0, 0.0, 0.0, 0.0);
+    float4 outSpecVisibility = float4(0.0, 0.0, 0.0, 0.0);
+    float outPenumbra = -1.0;
+
+    uint localCount = min(gsLocalCount, (uint)GRRP_MAX_LIGHTS_PER_TILE);
+    uint globalCount = min(gsGlobalCount, (uint)GRRP_MAX_LIGHTS_PER_TILE);
+    if (depth > 0.0)
+    {
+        float4 gb1 = _GRRPGBuffer1[pixel];
+        float4 gb2 = _GRRPGBuffer2[pixel];
+        uint shadingModel = (uint)round(gb2.a * 255.0);
+        if (shadingModel != GRRP_SHADING_NONE && shadingModel != GRRP_SHADING_UNLIT)
+        {
+            float3 position = _GRRPCameraOrigin + relPos;
+            float3 relative = position - _WorldSpaceCameraPos;
+            bool foliage = shadingModel == GRRP_SHADING_FOLIAGE;
+            guide = float4(relative, LocalRtPackGuide(gb1.rg, uint2(0, 0), foliage));
+
+            if (localCount == 0u && globalCount == 0u)
+            {
+                _LocalRtGuideOut[id] = guide;
+                _LocalRtVisibilityOut[id] = outVisibility;
+                _LocalRtSpecVisibilityOut[id] = outSpecVisibility;
+                _LocalRtPenumbraOut[id] = -1.0;
+                return;
+            }
+
+            GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0[pixel], gb1, gb2);
+            float relLenSq = dot(relative, relative);
+            float3 V = relLenSq > 1e-8 ? -relative * rsqrt(relLenSq) : float3(0.0, 0.0, 1.0);
+            float3 N = g.normalWS;
+            BRDFData brdf = GRRPBRDFData(g.albedo, g.metallic, g.smoothness, g.specular);
+            float footprint = LocalRtFootprint(relative);
+
+            float3 unshadowedDiff = 0.0;
+            float3 shadowedDiff = 0.0;
+            float3 unshadowedSpec = 0.0;
+            float3 shadowedSpec = 0.0;
+            float pixelPenumbra = -1.0;
+            uint localSamples = max(1u, (uint)_LocalRtSampling.x);
+            [loop]
+            for (uint i = 0u; i < localCount; i++)
+            {
+                GRRPPunctualLight light = _GRRPPunctualLights[gsLocalLights[i]];
+                float3 lightDiff, lightSpec;
+                GRRPPunctualUnshadowedSplit(light, brdf, position, N, V, g.shadingModel, g.translucency, lightDiff, lightSpec);
+                if (!any(lightDiff > 0.0) && !any(lightSpec > 0.0))
+                    continue;
+                uint rays = light.sourceRadius <= 0.0 ? 1u : localSamples;
+                float vis = 0.0;
+                float lightPenumbraSum = 0.0;
+                float lightPenumbraCount = 0.0;
+                [loop]
+                for (uint r = 0u; r < rays; r++)
+                {
+                    float2 u = LocalRtNoise(pixel, i * 17u + r);
+                    float pen;
+                    vis += TraceLightVisibility(light, position, N, footprint, u, pen);
+                    if (pen >= 0.0)
+                    {
+                        lightPenumbraSum += pen;
+                        lightPenumbraCount += 1.0;
+                    }
+                }
+                if (lightPenumbraCount > 0.0)
+                {
+                    float avgPen = lightPenumbraSum / lightPenumbraCount;
+                    pixelPenumbra = pixelPenumbra < 0.0 ? avgPen : min(pixelPenumbra, avgPen);
+                }
+                vis /= (float)rays;
+                unshadowedDiff += lightDiff;
+                shadowedDiff += lightDiff * vis;
+                unshadowedSpec += lightSpec;
+                shadowedSpec += lightSpec * vis;
+            }
+
+            uint globalBudget = max(1u, (uint)_LocalRtSampling.y);
+            uint activeGlobalLights = 0u;
+            bool tracedSpecGlobal = false;
+            if (globalCount > 0u)
+            {
+                float totalDiffWeight = 0.0;
+                float totalSpecWeight = 0.0;
+                float maxSpecWeight = 0.0;
+                int lastActiveDiff = -1;
+                int lastActiveSpec = -1;
+                int maxSpecIdx = -1;
+                float3 singleDiff = 0.0;
+                float3 singleSpec = 0.0;
+                float singleDiffWeight = 0.0;
+                float singleSpecWeight = 0.0;
+                if (globalCount == 1u)
+                {
+                    GRRPPunctualLight light = _GRRPPunctualLights[gsGlobalLights[0]];
+                    GRRPPunctualUnshadowedSplit(light, brdf, position, N, V, g.shadingModel, g.translucency, singleDiff, singleSpec);
+                    singleDiffWeight = LocalRtLuminance(singleDiff);
+                    singleSpecWeight = LocalRtLuminance(singleSpec);
+                    if (singleDiffWeight > 1e-6 || singleSpecWeight > 1e-6)
+                    {
+                        activeGlobalLights = 1u;
+                        if (singleDiffWeight > 1e-6)
+                        {
+                            totalDiffWeight = singleDiffWeight;
+                            lastActiveDiff = 0;
+                            unshadowedDiff += singleDiff;
+                        }
+                        if (singleSpecWeight > 1e-6)
+                        {
+                            totalSpecWeight = singleSpecWeight;
+                            maxSpecWeight = singleSpecWeight;
+                            lastActiveSpec = 0;
+                            maxSpecIdx = 0;
+                            unshadowedSpec += singleSpec;
+                        }
+                    }
+                }
+                else
+                {
+                    [loop]
+                    for (uint gIdx = 0u; gIdx < globalCount; gIdx++)
+                    {
+                        GRRPPunctualLight light = _GRRPPunctualLights[gsGlobalLights[gIdx]];
+                        float3 lightDiff, lightSpec;
+                        GRRPPunctualUnshadowedSplit(light, brdf, position, N, V, g.shadingModel, g.translucency, lightDiff, lightSpec);
+                        float wD = LocalRtLuminance(lightDiff);
+                        float wS = LocalRtLuminance(lightSpec);
+                        if (wD > 1e-6 || wS > 1e-6)
+                            activeGlobalLights++;
+                        if (wD > 1e-6)
+                        {
+                            totalDiffWeight += wD;
+                            lastActiveDiff = (int)gIdx;
+                            unshadowedDiff += lightDiff;
+                        }
+                        if (wS > 1e-6)
+                        {
+                            totalSpecWeight += wS;
+                            lastActiveSpec = (int)gIdx;
+                            if (wS > maxSpecWeight)
+                            {
+                                maxSpecWeight = wS;
+                                maxSpecIdx = (int)gIdx;
+                            }
+                            unshadowedSpec += lightSpec;
+                        }
+                    }
+                }
+
+                bool needDiff = totalDiffWeight > 1e-6 && lastActiveDiff >= 0;
+                bool needSpec = totalSpecWeight > 1e-6 && lastActiveSpec >= 0 &&
+                    (!needDiff || brdf.perceptualRoughness < 0.75 || totalSpecWeight >= totalDiffWeight * 0.05);
+                if (needDiff || needSpec)
+                {
+                    float jitterD = LocalRtNoise(pixel, 97u).x;
+                    float jitterS = LocalRtNoise(pixel, 193u).x;
+                    float invBudget = rcp((float)globalBudget);
+                    float prefixD = 0.0;
+                    float prefixS = 0.0;
+                    bool dominantSpec = maxSpecIdx >= 0 && maxSpecWeight >= totalSpecWeight * 0.7;
+                    float specTarget = jitterS * totalSpecWeight;
+                    uint nextSample = needDiff ? 0u : globalBudget;
+                    bool specDone = !needSpec;
+                    [loop]
+                    for (uint gIdx = 0u; gIdx < globalCount && (nextSample < globalBudget || !specDone); gIdx++)
+                    {
+                        GRRPPunctualLight light = _GRRPPunctualLights[gsGlobalLights[gIdx]];
+                        float3 lightDiff, lightSpec;
+                        float wD, wS;
+                        if (globalCount == 1u)
+                        {
+                            lightDiff = singleDiff;
+                            lightSpec = singleSpec;
+                            wD = singleDiffWeight;
+                            wS = singleSpecWeight;
+                        }
+                        else
+                        {
+                            GRRPPunctualUnshadowedSplit(light, brdf, position, N, V, g.shadingModel, g.translucency, lightDiff, lightSpec);
+                            wD = LocalRtLuminance(lightDiff);
+                            wS = LocalRtLuminance(lightSpec);
+                        }
+
+                        bool wantDiff = false;
+                        bool isLastD = (int)gIdx == lastActiveDiff;
+                        if (wD > 1e-6 && nextSample < globalBudget)
+                        {
+                            prefixD += wD;
+                            float firstTargetD = ((float)nextSample + jitterD) * invBudget * totalDiffWeight;
+                            wantDiff = isLastD || firstTargetD <= prefixD;
+                        }
+
+                        bool wantSpec = false;
+                        if (!specDone && wS > 1e-6)
+                        {
+                            if (dominantSpec)
+                            {
+                                if ((int)gIdx == maxSpecIdx)
+                                {
+                                    wantSpec = true;
+                                    specDone = true;
+                                }
+                            }
+                            else
+                            {
+                                prefixS += wS;
+                                bool isLastS = (int)gIdx == lastActiveSpec;
+                                if (isLastS || specTarget <= prefixS)
+                                {
+                                    wantSpec = true;
+                                    specDone = true;
+                                }
+                            }
+                        }
+
+                        if (!wantDiff && !wantSpec)
+                            continue;
+
+                        bool hardPoint = light.sourceRadius <= 0.0;
+                        float cachedVis = -1.0;
+                        float cachedPen = -1.0;
+
+                        if (wantDiff)
+                        {
+                            float scaleD = totalDiffWeight / (wD * (float)globalBudget);
+                            [loop]
+                            while (nextSample < globalBudget)
+                            {
+                                float targetD = ((float)nextSample + jitterD) * invBudget * totalDiffWeight;
+                                if (!isLastD && targetD > prefixD)
+                                    break;
+                                float vis;
+                                float pen;
+                                if (hardPoint && cachedVis >= 0.0)
+                                {
+                                    vis = cachedVis;
+                                    pen = cachedPen;
+                                }
+                                else
+                                {
+                                    float2 u = LocalRtNoise(pixel, 131u + nextSample * 13u + gIdx * 7u);
+                                    vis = TraceLightVisibility(light, position, N, footprint, u, pen);
+                                    cachedVis = vis;
+                                    cachedPen = pen;
+                                }
+                                if (pen >= 0.0)
+                                    pixelPenumbra = pixelPenumbra < 0.0 ? pen : min(pixelPenumbra, pen);
+                                shadowedDiff += lightDiff * (vis * scaleD);
+                                nextSample++;
+                            }
+                        }
+
+                        if (wantSpec)
+                        {
+                            float vis;
+                            if (cachedVis >= 0.0)
+                            {
+                                vis = cachedVis;
+                            }
+                            else
+                            {
+                                float pen;
+                                float2 u = LocalRtNoise(pixel, 257u + gIdx * 11u);
+                                vis = TraceLightVisibility(light, position, N, footprint, u, pen);
+                            }
+                            float scaleS = dominantSpec ? (totalSpecWeight / wS) : min(totalSpecWeight / wS, 4.0);
+                            shadowedSpec += lightSpec * (vis * scaleS);
+                            tracedSpecGlobal = true;
+                        }
+                    }
+                }
+            }
+
+            if (activeGlobalLights > 1u && pixelPenumbra < 0.0)
+                pixelPenumbra = LOCAL_RT_MAX_PENUMBRA;
+
+            float unshadowedDiffLum = LocalRtLuminance(unshadowedDiff);
+            float unshadowedSpecLum = LocalRtLuminance(unshadowedSpec);
+            if (unshadowedDiffLum > 1e-6 || unshadowedSpecLum > 1e-6)
+            {
+                float3 diffRatio = unshadowedDiffLum > 1e-6
+                    ? LocalRtComputeRatio(shadowedDiff, unshadowedDiff, unshadowedDiffLum)
+                    : LocalRtComputeRatio(shadowedSpec, unshadowedSpec, unshadowedSpecLum);
+                float3 specRatio = (unshadowedSpecLum > 1e-6 && (localCount > 0u || tracedSpecGlobal))
+                    ? LocalRtComputeRatio(shadowedSpec, unshadowedSpec, unshadowedSpecLum)
+                    : diffRatio;
+                outVisibility = float4(diffRatio, 1.0);
+                outSpecVisibility = float4(specRatio, 1.0);
+            }
+            outPenumbra = pixelPenumbra;
+        }
+    }
+
+    _LocalRtGuideOut[id] = guide;
+    _LocalRtVisibilityOut[id] = outVisibility;
+    _LocalRtSpecVisibilityOut[id] = outSpecVisibility;
+    _LocalRtPenumbraOut[id] = outPenumbra;
+}

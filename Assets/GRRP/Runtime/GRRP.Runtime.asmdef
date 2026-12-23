@@ -1,0 +1,27 @@
+{
+    "name": "GRRP.Runtime",
+    "rootNamespace": "GRRP",
+    "references": [
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.GPUDriven.Runtime",
+        "Unity.Mathematics",
+        "Unity.Collections",
+        "Unity.Burst",
+        "GRRP.FidelityFX.FSR3"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.modules.nvidia",
+            "expression": "1.0.0",
+            "define": "GRRP_NVIDIA_MODULE"
+        }
+    ],
+    "noEngineReferences": false
+}

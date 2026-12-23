@@ -1,0 +1,308 @@
+#pragma kernel TraceHorizons
+#pragma kernel Temporal
+#pragma kernel Filter
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/AmbientOcclusion.hlsl"
+
+Texture2D<float> _GRRPDepth;
+Texture2D<float4> _GRRPGBuffer1, _GRRPGBuffer2;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float4> _AOInput, _AOPrevious, _AOPreviousGuide;
+RWTexture2D<float4> _AOOutput, _AOGuideOutput;
+float4 _AOTrace; // world radius, slices, samples per side
+float4 _AOHistory; // jitter delta in UV, max history weight, clamp strength
+float4 _AOCameraDelta;
+int _AOFilterRadius;
+
+float3 PositionAt(uint2 pixel, float depth)
+{
+    return GRRPReconstructCameraRelativePosition((pixel + 0.5) * _GRRPScreenSize.zw, depth);
+}
+
+float3 SurfaceTangent(int2 pixel, int2 axis, float depth, float3 position)
+{
+    int2 limit = (int2)_GRRPScreenSize.xy - 1;
+    int2 before = pixel - axis;
+    int2 after = pixel + axis;
+    float nearDepth = all(before >= 0) ? _GRRPDepth[clamp(before, 0, limit)] : 0.0;
+    float farDepth = all(after <= limit) ? _GRRPDepth[clamp(after, 0, limit)] : 0.0;
+    if (nearDepth > 0.0 && (farDepth <= 0.0 || abs(nearDepth - depth) < abs(farDepth - depth)))
+        return position - PositionAt((uint2)before, nearDepth);
+    if (farDepth > 0.0)
+        return PositionAt((uint2)after, farDepth) - position;
+    return 0.0;
+}
+
+float3 SurfaceNormal(uint2 pixel, float depth, float3 position, float3 fallback, float3 view, float footprint)
+{
+    float3 dx = SurfaceTangent((int2)pixel, int2(1, 0), depth, position);
+    float3 dy = SurfaceTangent((int2)pixel, int2(0, 1), depth, position);
+    float3 geometric = cross(dx, dy);
+    float areaSquared = dot(geometric, geometric);
+    // A depth discontinuity can pair derivatives from different surfaces.
+    float maxEdge = max(_AOTrace.x, footprint * 12.0);
+    bool valid = areaSquared > 1e-18 && max(dot(dx, dx), dot(dy, dy)) <= maxEdge * maxEdge;
+    float3 normal = valid ? geometric * rsqrt(max(areaSquared, 1e-18)) : fallback;
+    return dot(normal, view) >= 0.0 ? normal : -normal;
+}
+
+float2 HorizonNoise(uint2 id)
+{
+    uint hash = id.x * 0x7feb352du + id.y * 0x846ca68bu;
+    hash ^= hash >> 16;
+    hash *= 0x27d4eb2du;
+    return frac(float2(hash & 65535u, hash >> 16) / 65536.0 + GRRPFrameIndex() * float2(0.754877666, 0.569840296));
+}
+
+float HorizonCosine(uint2 pixel, float2 axis, float radiusPixels, float3 origin, float3 view,
+                    float3 normal, float planeTolerance, float phase)
+{
+    float horizon = -1.0;
+    int2 last = (int2)pixel;
+    uint steps = (uint)_AOTrace.z;
+    [loop]
+    for (uint s = 0; s < steps; s++)
+    {
+        float t = (s + phase) / steps;
+        float sampleRadius = max(1.0, t * t * radiusPixels);
+        int2 p = (int2)pixel + (int2)round(axis * sampleRadius);
+        if (all(p == last)) continue;
+        last = p;
+        if (any(p < 0) || any(p >= (int2)_GRRPScreenSize.xy)) break;
+        float depth = _GRRPDepth[p];
+        if (depth <= 0.0) continue;
+        float3 delta = PositionAt(p, depth) - origin;
+        float lengthSquared = dot(delta, delta);
+        if (lengthSquared <= 1e-8 || lengthSquared >= _AOTrace.x * _AOTrace.x) continue;
+        float invDistance = rsqrt(lengthSquared);
+        float distance = lengthSquared * invDistance;
+        // Samples at or below the receiver plane cannot raise its horizon.
+        if (dot(delta, normal) <= planeTolerance + 0.01 * distance) continue;
+        float range = saturate((1.0 - distance / _AOTrace.x) * 2.0);
+        horizon = max(horizon, lerp(-1.0, dot(delta, view) * invDistance, range));
+    }
+    return clamp(horizon, -1.0, 1.0);
+}
+
+float IntegrateArc(float angle, float normalAngle, float2 normal)
+{
+    return (normal.x + 2.0 * angle * normal.y - cos(2.0 * angle - normalAngle)) * 0.25;
+}
+
+float TraceVisibility(uint2 pixel, float depth, float3 position, float3 normal, float2 noise)
+{
+    float3 view = _AOProjection.y > 0.5 ? UNITY_MATRIX_V[2].xyz : normalize(-position);
+    float footprint = AOPixelFootprint(position);
+    float radiusPixels = min(_AOTrace.x / footprint, 144.0);
+    if (radiusPixels < 1.0)
+        return 1.0;
+
+    normal = SurfaceNormal(pixel, depth, position, normal, view, footprint);
+    // Unproject both pixel axes so the horizon directions and integration plane
+    // share the same render-target orientation, including projection flips.
+    float3 screenX = PositionAt(pixel + uint2(1, 0), depth) - position;
+    float3 screenY = PositionAt(pixel + uint2(0, 1), depth) - position;
+    float planeTolerance = clamp(footprint * 0.15, 0.0005, _AOTrace.x * 0.025);
+    float visibility = 0.0, openVisibility = 0.0;
+    uint slices = (uint)_AOTrace.y;
+    [loop]
+    for (uint i = 0; i < slices; i++)
+    {
+        float angle = PI * (i + noise.x) / slices;
+        float2 axis = float2(cos(angle), sin(angle));
+        float3 tangent = screenX * axis.x + screenY * axis.y;
+        tangent = normalize(tangent - view * dot(tangent, view));
+        float2 projected = float2(dot(normal, view), dot(normal, tangent));
+        float projectedLength = length(projected);
+        if (projectedLength <= 1e-4) continue;
+        projected /= projectedLength;
+        float normalAngle = atan2(projected.y, projected.x);
+        float horizon0 = HorizonCosine(pixel, -axis, radiusPixels, position, view, normal, planeTolerance, lerp(0.35, 0.95, noise.y));
+        float horizon1 = HorizonCosine(pixel, axis, radiusPixels, position, view, normal, planeTolerance, lerp(0.35, 0.95, 1.0 - noise.y));
+        float2 arc = normalAngle + clamp(float2(-acos(horizon0), acos(horizon1)) - normalAngle, -0.5 * PI, 0.5 * PI);
+        visibility += projectedLength * (IntegrateArc(arc.x, normalAngle, projected) + IntegrateArc(arc.y, normalAngle, projected));
+        openVisibility += projectedLength * (IntegrateArc(normalAngle - 0.5 * PI, normalAngle, projected) +
+            IntegrateArc(normalAngle + 0.5 * PI, normalAngle, projected));
+    }
+    return openVisibility > 1e-4 ? saturate(visibility / openVisibility) : 1.0;
+}
+
+[numthreads(8, 8, 1)]
+void TraceHorizons(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_AOSize.xy)) return;
+    uint stride = (uint)_AOConfig.x;
+    uint2 start = id * stride;
+    uint2 limit = (uint2)_GRRPScreenSize.xy - 1u;
+    uint2 pixel = min(start + stride / 2u, limit);
+    float depth = _GRRPDepth[pixel];
+    // Even strides have no center pixel: pick among the central 2x2 block, which is symmetric
+    // around the tile center that GRRPScreenGridCoord assumes.
+    if ((stride & 1u) == 0u)
+    {
+        // Prefer the nearest surface so thin occluders survive downsampling.
+        [unroll]
+        for (uint i = 0; i < 3; i++)
+        {
+            uint2 p = min(start + stride / 2u - 1u + uint2(i & 1u, i >> 1u), limit);
+            float candidate = _GRRPDepth[p];
+            if (candidate > depth)
+            {
+                depth = candidate;
+                pixel = p;
+            }
+        }
+    }
+
+    float4 guide = 0.0;
+    float visibility = 1.0;
+    if (depth > 0.0)
+    {
+        float3 position = PositionAt(pixel, depth);
+        float2 encoded = _GRRPGBuffer1[pixel].rg;
+        float3 normal = GRRPDecodeNormal(encoded);
+        uint shading = (uint)round(_GRRPGBuffer2[pixel].a * 255.0);
+        float packed = GRRPPackScreenGuide(encoded, pixel - start);
+        if (shading == GRRP_SHADING_FOLIAGE)
+            packed += (float)(1u << 22);
+        guide = float4(position, packed);
+        if (shading != GRRP_SHADING_NONE && shading != GRRP_SHADING_UNLIT)
+            visibility = TraceVisibility(pixel, depth, position, normal, HorizonNoise(id));
+    }
+    _AOGuideOutput[id] = guide;
+    _AOOutput[id] = float4(visibility, 1.0, 0.0, 0.0);
+}
+
+void GatherPrevious(int2 p, float3 n, float3 expected, float tolerance, bool foliage, float spatial,
+                    float2 previousPixel, bool search, inout float3 history, inout float total)
+{
+    if (spatial <= 0.0 || any(p < 0) || any(p >= (int2)_AOSize.xy)) return;
+    float4 guide = _AOPreviousGuide[p];
+    if (guide.w <= 0.0 || foliage != AOGuideIsFoliage(guide.w))
+        return;
+    float geometry = GRRPScreenHistoryGeometry(n, expected, guide, tolerance, foliage);
+    float weight = geometry * (search ? GRRPScreenHistorySpatial(p, guide.w, previousPixel, _AOConfig.x) : spatial);
+    if (weight <= 0.0) return;
+    float3 value = _AOPrevious[p].xyz;
+    if (value.y < 1.0) return;
+    history += value * weight;
+    total += weight;
+}
+
+float RectifyVisibility(int2 id, float3 position, float3 normal, float tolerance, bool foliage, float3 history)
+{
+    float mean = 0.0, moment = 0.0, total = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 p = id + int2(x, y);
+            if (any(p < 0) || any(p >= (int2)_AOSize.xy)) continue;
+            float w = AOGeometryWeight(normal, position, _AOGuide[p], tolerance, foliage);
+            float value = _AOInput[p].x;
+            mean += value * w;
+            moment += value * value * w;
+            total += w;
+        }
+    if (total < 2.5) return history.x;
+    mean /= total;
+    float variance = max(history.z, moment / total - mean * mean);
+    float extent = 0.12 + 2.2 * sqrt(variance);
+    float strength = _AOHistory.w * saturate((total - 2.5) / 2.5) * (foliage ? 0.5 : 1.0);
+    return lerp(history.x, clamp(history.x, mean - extent, mean + extent), strength);
+}
+
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_AOSize.xy)) return;
+    float4 guide = _AOGuide[id];
+    float current = _AOInput[id].x;
+    float4 result = float4(current, guide.w > 0.0 ? 1.0 : 0.0, 0.0, 0.0);
+    if (_AOHistory.z > 0.0 && guide.w > 0.0)
+    {
+        uint2 pixel = id * (uint)_AOConfig.x + GRRPScreenGuideOffset(guide.w);
+        float2 uv = GRRPReprojectScreenPixel(pixel, _GRRPVelocity[pixel], _AOHistory.xy);
+        if (all(uv >= 0.0) && all(uv < 1.0))
+        {
+            float2 previousPixel = uv * _GRRPScreenSize.xy - 0.5;
+            float3 n = GRRPUnpackScreenNormal(guide.w);
+            float3 expected = guide.xyz + _AOCameraDelta.xyz;
+            bool foliage = AOGuideIsFoliage(guide.w);
+            float tolerance = AOPixelFootprint(guide.xyz) * _AOConfig.x * 1.25;
+            float3 history = 0.0;
+            float total = 0.0;
+            // Gather history by the actual positions of the previous probes, not their nominal tile
+            // centers. Probes pick the nearest surface of their tile, which on ground is always the
+            // same side, so nominal bilinear weights pulled history from a neighbor every frame and
+            // made it drift.
+            {
+                int2 center = (int2)floor(max(previousPixel + 0.5, 0.0) / _AOConfig.x);
+                float3 recovered = 0;
+                float recoveredWeight = 0;
+                [unroll]
+                for (int y = -1; y <= 1; y++)
+                    [unroll]
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        GatherPrevious(center + int2(x, y), n, expected, tolerance, foliage, 1.0,
+                            previousPixel, true, recovered, recoveredWeight);
+                    }
+                if (recoveredWeight > 1e-5)
+                {
+                    history = recovered;
+                    total = recoveredWeight;
+                }
+            }
+            if (total > 1e-5)
+            {
+                history /= total;
+                float old = history.x;
+                if (_AOHistory.w > 0.0 && history.y >= 4.0)
+                    old = RectifyVisibility(id, guide.xyz, n, tolerance, foliage, history);
+                float age = min(128.0, history.y + 1.0);
+                float weight = min(_AOHistory.z, 1.0 - rcp(age));
+                float error = current - history.x;
+                result = float4(lerp(current, old, weight), age, lerp(error * error, history.z, weight), weight);
+            }
+        }
+    }
+    _AOOutput[id] = result;
+}
+
+[numthreads(8, 8, 1)]
+void Filter(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_AOSize.xy)) return;
+    float4 guide = _AOGuide[id];
+    float4 result = _AOInput[id];
+    if (guide.w > 0.0)
+    {
+        bool foliage = AOGuideIsFoliage(guide.w);
+        float3 n = GRRPUnpackScreenNormal(guide.w);
+        float tolerance = AOPixelFootprint(guide.xyz) * _AOConfig.x * (0.9 + 0.3 * _AOFilterRadius);
+        float sum = 4.0 * result.x, total = 4.0;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                if (x == 0 && y == 0) continue;
+                int2 p = (int2)id + int2(x, y) * _AOFilterRadius;
+                if (any(p < 0) || any(p >= (int2)_AOSize.xy)) continue;
+                float w = AOGeometryWeight(n, guide.xyz, _AOGuide[p], tolerance, foliage);
+                float4 neighbor = _AOInput[p];
+                float variance = max(result.z, neighbor.z);
+                float difference = (result.x - neighbor.x) / (0.16 + 2.0 * sqrt(variance));
+                float confidence = saturate((min(result.y, neighbor.y) - 2.0) / 6.0);
+                w *= (x == 0 || y == 0 ? 2.0 : 1.0) * lerp(1.0, exp2(-difference * difference), confidence);
+                sum += w * neighbor.x;
+                total += w;
+            }
+        result.x = sum / total;
+    }
+    _AOOutput[id] = result;
+}

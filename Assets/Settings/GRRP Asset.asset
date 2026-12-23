@@ -1,0 +1,139 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 10982efaf281ec84ea32cc6fba26405e, type: 3}
+  m_Name: GRRP Asset
+  m_EditorClassIdentifier: GRRP.Runtime::GRRP.GRRPAsset
+  geometry:
+    pixelError: 2
+    pagePoolMegabytes: 768
+    streamingMegabytesPerFrame: 24
+    maxVisibleClusters: 4194304
+    rendererRegistrationMilliseconds: 4
+    renderersPerFrame: 4096
+    sdfBulkUpdateInterval: 4
+    sdfClipmapPagesPerFrame: 96
+    sdfClipmapCandidatesPerFrame: 8192
+    sdfClipmapNodesPerFrame: 65536
+    tessellation: 0
+    tessellationDebug: 1
+    tessellationShadows: 1
+    tessellationEdgePixels: 4
+    occlusionCulling: 1
+    impostorPixelSize: 12
+    positionPrecision: 14
+    terrainLodDistance: 3
+    rasterBackend: 1
+    softwareRaster: 0
+    softwareComputeBackend: 0
+    softwareTrianglePixels: 2
+  foliage:
+    voxelFoliage: 1
+    cameraTriangleFoliageOnly: 0
+    triangleErrorScale: 1
+    softwareVoxelRaster: 1
+    voxelBrickRaster: 0
+    frontToBackVoxelRaster: 1
+    voxelPixelError: 2
+    coverageMode: 2
+    coverageThreshold: 0.35
+    jitterStrength: 0.5
+    voxelOcclusionCoverage: 0.67
+    voxelOcclusionCulling: 1
+    denoise:
+      enabled: 0
+      temporalWeight: 0.99
+      temporalClamp: 0.63
+      spatialRadius: 0
+      halfResolution: 0
+      subpixelJitter: 0
+      strength: 1
+  shadows:
+    enabled: 1
+    technique: 1
+    filter: 1
+    sunAngularRadius: 0.27
+    blockerSearchRadius: 24
+    blockerSamples: 7
+    maxPenumbra: 32
+    penumbraOffset: 0
+    penumbraSamples: 3
+    smrtRays: 1
+    smrtSteps: 1
+    smrtGapFill: 1
+    filterTemporalWeight: 0.7
+    filterTemporalClamp: 0.3
+    maxDenoiseRadius: 0
+    filterHalfResolution: 0
+    rayTracedSamples: 1
+    rayTracedDistance: 500
+    virtualPagePool: 2048
+    virtualResolutionBias: 0
+    virtualWpoDistance: 20
+    virtualWpoInterval: 4
+    cascadeCount: 4
+    resolution: 1024
+    maxDistance: 1000
+    cascadeSplits: {x: 0.02, y: 0.06, z: 0.18}
+    depthBias: 4
+    normalBias: 0.1
+    casterExtent: 250
+    cascadeFit: 1
+    staggerFarCascades: 1
+    lodBias: 2
+  localShadows:
+    enabled: 1
+    m_LegacyFaceResolution: 512
+    atlasSize: 2048
+    maxShadowedLights: 3
+    filter: 1
+    m_LegacySourceRadius: 0.08
+    pcfBlurRadius: 1
+    pcssTemporalAccumulation: 0
+    pcssHistoryWeight: 0.85
+    depthBias: 0.5
+    normalBias: 1
+    blockerSamples: 8
+    filterSamples: 12
+    maxFilterRadius: 12
+    penumbraOffset: 0
+    rayTracingMode: 0
+    rayTracedLocalSamples: 1
+    rayTracedGlobalSamples: 2
+    rayTracedTemporalWeight: 0.92
+    rayTracedTemporalClamp: 0.35
+    rayTracedDenoiseIterations: 3
+    rayTracedSpecDenoiseIterations: 2
+    rayTracedResolution: 1
+  rayTracing:
+    backend: 1
+    shaderExecutionReordering: 1
+    compactStaticBlas: 1
+    allowRefit: 1
+    geometryMode: 0
+    proxyMinTriangles: 1000
+    proxyCurveExponent: 0.65
+    proxyTriangleBudget: 250000
+    autoBake: 1
+  quality:
+    renderScale: 1
+    maxPunctualLights: 256
+  defaultVolumeProfile: {fileID: 11400000, guid: 6a8d54a6df91a044d8c5383aabb11a49, type: 2}
+  defaultMaterialOverride: {fileID: 0}
+  defaultTerrainMaterialOverride: {fileID: 2100000, guid: 239a89fd81e290846932963fa24a20f6, type: 2}
+  debugView: 0
+  triangleDebugMode: 1
+  m_LegacyIndirectLighting:
+    enabled: 0
+    intensity: 0
+    traceDistance: 0
+    sceneRadius: 0
+    downsample: 0

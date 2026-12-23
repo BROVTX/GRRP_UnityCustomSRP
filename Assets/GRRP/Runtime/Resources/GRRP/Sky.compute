@@ -1,0 +1,269 @@
+#pragma kernel RenderSky
+#pragma kernel Prefilter
+#pragma kernel ProjectSH
+#pragma kernel UploadSH
+
+#define PI 3.14159265359
+#define EARTH_RADIUS 6360000.0
+#define ATMOSPHERE_RADIUS 6460000.0
+#define RAYLEIGH_HEIGHT 8000.0
+#define MIE_HEIGHT 1200.0
+// Ozone: a tent shaped layer that absorbs without scattering. It keeps the zenith blue at
+// twilight, when the light reaching the high atmosphere has crossed it at a grazing angle.
+#define OZONE_CENTER 25000.0
+#define OZONE_HALF_WIDTH 15000.0
+#define VIEW_STEPS 24
+#define LIGHT_STEPS 6
+#define SH_THREADS 256
+
+RWTexture2DArray<float4> _SkyOut;
+RWTexture2DArray<float4> _EnvironmentOut;
+TextureCube<float4> _SkySource;
+SamplerState sampler_LinearClamp;
+RWStructuredBuffer<float4> _SHOut;
+StructuredBuffer<float4> _SHIn;
+
+float4 _SunDirection;
+float4 _SunRadiance;
+float4 _SkyParams;
+float4 _FaceParams;
+
+static const float3 kRayleigh = float3(5.802e-6, 13.558e-6, 33.1e-6);
+static const float3 kOzone = float3(0.650e-6, 1.881e-6, 0.085e-6);
+
+float OzoneDensity(float h)
+{
+    return saturate(1.0 - abs(h - OZONE_CENTER) / OZONE_HALF_WIDTH);
+}
+
+float3 Sanitize(float3 v)
+{
+    return (any(isnan(v)) || any(isinf(v))) ? 0.0 : max(v, 0.0);
+}
+static const float kMie = 3.996e-6;
+static const float kMieExtinction = 4.44e-6;
+
+float3 FaceDirection(uint face, float2 uv)
+{
+    float2 p = uv * 2.0 - 1.0;
+    if (face == 0) return normalize(float3(1.0, -p.y, -p.x));
+    if (face == 1) return normalize(float3(-1.0, -p.y, p.x));
+    if (face == 2) return normalize(float3(p.x, 1.0, p.y));
+    if (face == 3) return normalize(float3(p.x, -1.0, -p.y));
+    if (face == 4) return normalize(float3(p.x, -p.y, 1.0));
+    return normalize(float3(-p.x, -p.y, -1.0));
+}
+
+float2 SphereDistances(float3 origin, float3 dir, float radius)
+{
+    float b = dot(origin, dir);
+    float c = dot(origin, origin) - radius * radius;
+    float d = b * b - c;
+    if (d < 0.0)
+        return float2(-1.0, -1.0);
+    d = sqrt(d);
+    return float2(-b - d, -b + d);
+}
+
+float3 OpticalDepthToSun(float3 position, float3 sun)
+{
+    float2 top = SphereDistances(position, sun, ATMOSPHERE_RADIUS);
+    float2 ground = SphereDistances(position, sun, EARTH_RADIUS);
+    if (ground.x > 0.0)
+        return 1e9;
+    float stepLength = top.y / LIGHT_STEPS;
+    float3 depth = 0.0;
+    for (int i = 0; i < LIGHT_STEPS; i++)
+    {
+        float3 p = position + sun * stepLength * (i + 0.5);
+        float h = length(p) - EARTH_RADIUS;
+        depth += float3(exp(-h / RAYLEIGH_HEIGHT), exp(-h / MIE_HEIGHT), OzoneDensity(h)) * stepLength;
+    }
+    return kRayleigh * depth.x + kMieExtinction * depth.y + kOzone * depth.z;
+}
+
+float3 Atmosphere(float3 dir, float3 sun, out float3 transmittance)
+{
+    float3 origin = float3(0.0, EARTH_RADIUS + clamp(_SkyParams.y, 1.0, 50000.0), 0.0);
+    float2 top = SphereDistances(origin, dir, ATMOSPHERE_RADIUS);
+    float2 ground = SphereDistances(origin, dir, EARTH_RADIUS);
+    float rayLength = ground.x > 0.0 ? ground.x : top.y;
+    float stepLength = rayLength / VIEW_STEPS;
+
+    float mu = dot(dir, sun);
+    float rayleighPhase = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+    float g = 0.76;
+    float miePhase = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(abs(1.0 + g * g - 2.0 * g * mu), 1.5));
+
+    float3 optical = 0.0;
+    float3 rayleigh = 0.0;
+    float3 mie = 0.0;
+    for (int i = 0; i < VIEW_STEPS; i++)
+    {
+        float3 p = origin + dir * stepLength * (i + 0.5);
+        float h = length(p) - EARTH_RADIUS;
+        float densityR = exp(-h / RAYLEIGH_HEIGHT) * stepLength;
+        float densityM = exp(-h / MIE_HEIGHT) * stepLength;
+        optical += kRayleigh * densityR + kMieExtinction * densityM + kOzone * (OzoneDensity(h) * stepLength);
+        float3 attenuation = exp(-(optical + OpticalDepthToSun(p, sun)));
+        rayleigh += attenuation * densityR;
+        mie += attenuation * densityM;
+    }
+    transmittance = exp(-optical);
+    float3 color = rayleigh * kRayleigh * rayleighPhase + mie * kMie * miePhase;
+    if (ground.x > 0.0)
+    {
+        float3 groundPoint = origin + dir * ground.x;
+        float3 normal = normalize(groundPoint);
+        float3 sunTransmittance = exp(-OpticalDepthToSun(groundPoint + normal, sun));
+        color += transmittance * sunTransmittance * saturate(dot(normal, sun)) * _SkyParams.z / PI;
+    }
+    return color;
+}
+
+[numthreads(8, 8, 1)]
+void RenderSky(uint3 id : SV_DispatchThreadID)
+{
+    uint size = (uint)_FaceParams.x;
+    if (id.x >= size || id.y >= size)
+        return;
+    float3 dir = FaceDirection(id.z, (float2(id.xy) + 0.5) / size);
+    float3 transmittance;
+    float3 radiance = Atmosphere(dir, _SunDirection.xyz, transmittance) * _SunRadiance.rgb * _SkyParams.x;
+    _SkyOut[id] = float4(Sanitize(radiance), 1.0);
+}
+
+float RadicalInverse(uint bits)
+{
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+[numthreads(8, 8, 1)]
+void Prefilter(uint3 id : SV_DispatchThreadID)
+{
+    uint size = (uint)_FaceParams.x;
+    if (id.x >= size || id.y >= size)
+        return;
+    float3 N = FaceDirection(id.z, (float2(id.xy) + 0.5) / size);
+    float roughness = _FaceParams.y;
+    if (roughness <= 0.0)
+    {
+        _EnvironmentOut[id] = float4(Sanitize(_SkySource.SampleLevel(sampler_LinearClamp, N, 0).rgb), 1.0);
+        return;
+    }
+    float a = roughness * roughness;
+    float3 up = abs(N.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 T = normalize(cross(up, N));
+    float3 B = cross(N, T);
+    float3 sum = 0.0;
+    float weight = 0.0;
+    const uint samples = 64;
+    for (uint i = 0; i < samples; i++)
+    {
+        float2 xi = float2((i + 0.5) / samples, RadicalInverse(i));
+        float phi = 2.0 * PI * xi.x;
+        float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+        float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
+        float3 H = T * (sinTheta * cos(phi)) + B * (sinTheta * sin(phi)) + N * cosTheta;
+        float3 L = 2.0 * dot(N, H) * H - N;
+        float NdotL = dot(N, L);
+        if (NdotL > 0.0)
+        {
+            float lod = clamp(roughness * 4.0, 0.0, _FaceParams.z);
+            sum += _SkySource.SampleLevel(sampler_LinearClamp, L, lod).rgb * NdotL;
+            weight += NdotL;
+        }
+    }
+    _EnvironmentOut[id] = float4(Sanitize(sum / max(weight, 1e-4)), 1.0);
+}
+
+groupshared float3 gsSH[SH_THREADS][9];
+
+[numthreads(SH_THREADS, 1, 1)]
+void ProjectSH(uint tid : SV_GroupThreadID)
+{
+    uint size = (uint)_FaceParams.x;
+    uint total = size * size * 6;
+    float3 c[9];
+    [unroll]
+    for (uint k = 0; k < 9; k++)
+        c[k] = 0.0;
+
+    for (uint index = tid; index < total; index += SH_THREADS)
+    {
+        uint face = index / (size * size);
+        uint pixel = index - face * size * size;
+        float2 uv = (float2(pixel % size, pixel / size) + 0.5) / size;
+        float3 dir = FaceDirection(face, uv);
+        float2 p = uv * 2.0 - 1.0;
+        float solidAngle = 4.0 / (size * size * pow(1.0 + dot(p, p), 1.5));
+        float3 radiance = Sanitize(_SkySource.SampleLevel(sampler_LinearClamp, dir, 0).rgb) * solidAngle;
+        c[0] += radiance * 0.282095;
+        c[1] += radiance * 0.488603 * dir.y;
+        c[2] += radiance * 0.488603 * dir.z;
+        c[3] += radiance * 0.488603 * dir.x;
+        c[4] += radiance * 1.092548 * dir.x * dir.y;
+        c[5] += radiance * 1.092548 * dir.y * dir.z;
+        c[6] += radiance * 0.315392 * (3.0 * dir.z * dir.z - 1.0);
+        c[7] += radiance * 1.092548 * dir.x * dir.z;
+        c[8] += radiance * 0.546274 * (dir.x * dir.x - dir.y * dir.y);
+    }
+    [unroll]
+    for (uint j = 0; j < 9; j++)
+        gsSH[tid][j] = c[j];
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint stride = SH_THREADS / 2; stride > 0; stride >>= 1)
+    {
+        if (tid < stride)
+        {
+            [unroll]
+            for (uint m = 0; m < 9; m++)
+                gsSH[tid][m] += gsSH[tid + stride][m];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid != 0)
+        return;
+    float3 L[9];
+    [unroll]
+    for (uint n = 0; n < 9; n++)
+        L[n] = gsSH[0][n];
+    float3 c0 = L[0];
+    float3 c1x = L[3] * (2.0 / 3.0);
+    float3 c1y = L[1] * (2.0 / 3.0);
+    float3 c1z = L[2] * (2.0 / 3.0);
+    float3 c2xy = L[4] * 0.25;
+    float3 c2yz = L[5] * 0.25;
+    float3 c20 = L[6] * 0.25;
+    float3 c2xz = L[7] * 0.25;
+    float3 c22 = L[8] * 0.25;
+    float3 a = 0.488603 * c1x;
+    float3 b = 0.488603 * c1y;
+    float3 cz = 0.488603 * c1z;
+    float3 w = 0.282095 * c0 - 0.315392 * c20;
+    _SHOut[0] = float4(a.r, b.r, cz.r, w.r);
+    _SHOut[1] = float4(a.g, b.g, cz.g, w.g);
+    _SHOut[2] = float4(a.b, b.b, cz.b, w.b);
+    float3 bxy = 1.092548 * c2xy;
+    float3 byz = 1.092548 * c2yz;
+    float3 bzz = 0.946176 * c20;
+    float3 bzx = 1.092548 * c2xz;
+    _SHOut[3] = float4(bxy.r, byz.r, bzz.r, bzx.r);
+    _SHOut[4] = float4(bxy.g, byz.g, bzz.g, bzx.g);
+    _SHOut[5] = float4(bxy.b, byz.b, bzz.b, bzx.b);
+    float3 cc = 0.546274 * c22;
+    _SHOut[6] = float4(cc, 1.0);
+}
+
+[numthreads(7, 1, 1)]
+void UploadSH(uint tid : SV_GroupThreadID)
+{
+    _SHOut[tid] = _SHIn[tid];
+}

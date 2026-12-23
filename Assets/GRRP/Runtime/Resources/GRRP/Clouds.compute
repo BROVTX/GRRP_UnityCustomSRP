@@ -1,0 +1,380 @@
+#pragma kernel GenerateShape
+#pragma kernel GenerateDetail
+#pragma kernel Shadow
+#pragma kernel Trace
+#pragma kernel Temporal
+
+// Volumetric clouds: tileable Perlin-Worley noise volumes generated once, a sun transmittance map
+// for cloud shadows, a half resolution ray march of the cloud layer with jittered steps, and
+// temporal accumulation reprojected by the mean cloud distance of each pixel.
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/CloudLayer.hlsl"
+
+#define SHAPE_SIZE 128
+#define DETAIL_SIZE 32
+#define LIGHT_STEPS 6
+#define SHADOW_STEPS 16
+
+Texture2D<float> _GRRPDepth;
+RWTexture3D<float4> _CloudNoiseOut;
+Texture3D<float4> _CloudShape;
+Texture3D<float4> _CloudDetail;
+SamplerState sampler_CloudLinearRepeat;
+
+RWTexture2D<float> _CloudShadowOut;
+RWTexture2D<float4> _CloudCurrentOut;
+RWTexture2D<float> _CloudDistanceOut;
+Texture2D<float4> _CloudCurrent;
+Texture2D<float> _CloudDistance;
+Texture2D<float4> _CloudHistory;
+RWTexture2D<float4> _CloudOutput;
+SamplerState sampler_CloudLinearClamp;
+
+float4 _CloudShapeParams;  // 1 / shape size, 1 / detail size, detail strength, coverage
+float4 _CloudWind;         // shape offset xyz in meters, extinction per meter at full density
+float4 _CloudLighting;     // forward scattering, steps, history weight, unused
+float4 _CloudSun;          // sun radiance rgb inside the clouds, unused
+float4 _CloudAmbient;      // sky light scale, unused
+float4 _CloudSize;         // width, height, 1 / width, 1 / height of the cloud targets
+uint _CloudShadowResolution;
+
+// ---------------------------------------------------------------------------------------------
+// Tileable noise
+
+float3 Hash33(uint3 p)
+{
+    p = p * uint3(1664525u, 1013904223u, 2654435761u) + uint3(1013904223u, 1664525u, 22695477u);
+    p.x += p.y * p.z;
+    p.y += p.z * p.x;
+    p.z += p.x * p.y;
+    p ^= p >> 16u;
+    p.x += p.y * p.z;
+    p.y += p.z * p.x;
+    p.z += p.x * p.y;
+    return float3(p & 0xFFFFu) / 65535.0;
+}
+
+int3 Wrap(int3 cell, int period)
+{
+    return (int3)((uint3)(cell + period * 64) % (uint)period);
+}
+
+// Inverted cellular noise with period cells along each axis of the unit cube.
+float Worley(float3 p, int period)
+{
+    float3 scaled = p * period;
+    int3 cell = (int3)floor(scaled);
+    float3 local = scaled - cell;
+    float nearest = 1.0;
+    [unroll]
+    for (int z = -1; z <= 1; z++)
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int3 offset = int3(x, y, z);
+                float3 feature = offset + Hash33((uint3)Wrap(cell + offset, period));
+                nearest = min(nearest, length(feature - local));
+            }
+    return 1.0 - saturate(nearest);
+}
+
+float WorleyFbm(float3 p, int period)
+{
+    return Worley(p, period) * 0.625 + Worley(p, period * 2) * 0.25 + Worley(p, period * 4) * 0.125;
+}
+
+float Gradient(int3 cell, int period, float3 offset)
+{
+    float3 g = Hash33((uint3)Wrap(cell, period)) * 2.0 - 1.0;
+    return dot(normalize(g + 1e-4), offset);
+}
+
+// Tileable gradient noise in [0, 1].
+float Perlin(float3 p, int period)
+{
+    float3 scaled = p * period;
+    int3 cell = (int3)floor(scaled);
+    float3 f = scaled - cell;
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n000 = Gradient(cell + int3(0, 0, 0), period, f - float3(0, 0, 0));
+    float n100 = Gradient(cell + int3(1, 0, 0), period, f - float3(1, 0, 0));
+    float n010 = Gradient(cell + int3(0, 1, 0), period, f - float3(0, 1, 0));
+    float n110 = Gradient(cell + int3(1, 1, 0), period, f - float3(1, 1, 0));
+    float n001 = Gradient(cell + int3(0, 0, 1), period, f - float3(0, 0, 1));
+    float n101 = Gradient(cell + int3(1, 0, 1), period, f - float3(1, 0, 1));
+    float n011 = Gradient(cell + int3(0, 1, 1), period, f - float3(0, 1, 1));
+    float n111 = Gradient(cell + int3(1, 1, 1), period, f - float3(1, 1, 1));
+    float nx00 = lerp(n000, n100, u.x), nx10 = lerp(n010, n110, u.x);
+    float nx01 = lerp(n001, n101, u.x), nx11 = lerp(n011, n111, u.x);
+    return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z) * 0.5 + 0.5;
+}
+
+float PerlinFbm(float3 p, int period)
+{
+    float sum = 0.0, amplitude = 0.5, total = 0.0;
+    [unroll]
+    for (int octave = 0; octave < 5; octave++)
+    {
+        sum += Perlin(p, period << octave) * amplitude;
+        total += amplitude;
+        amplitude *= 0.5;
+    }
+    return sum / total;
+}
+
+float CloudRemap(float value, float from0, float from1, float to0, float to1)
+{
+    return to0 + (value - from0) / max(from1 - from0, 1e-5) * (to1 - to0);
+}
+
+// Range of the eroded Perlin-Worley base shape (about its 1st and 99th percentile). The raw shape
+// sits in a narrow band, so it is stretched to [0, 1] to make coverage a fraction of the sky.
+#define BASE_SHAPE_MIN 0.69
+#define BASE_SHAPE_MAX 0.86
+
+// Shape volume: r eroded Perlin-Worley base shape in [0, 1], gba Worley octaves.
+[numthreads(4, 4, 4)]
+void GenerateShape(uint3 id : SV_DispatchThreadID)
+{
+    float3 p = (id + 0.5) / SHAPE_SIZE;
+    float worley = WorleyFbm(p, 4);
+    float worley8 = WorleyFbm(p, 8);
+    float worley16 = WorleyFbm(p, 16);
+    float perlinWorley = saturate(CloudRemap(PerlinFbm(p, 4), worley - 1.0, 1.0, 0.0, 1.0));
+    float erosion = worley * 0.625 + worley8 * 0.25 + worley16 * 0.125;
+    float base = CloudRemap(perlinWorley, erosion - 1.0, 1.0, 0.0, 1.0);
+    _CloudNoiseOut[id] = float4(saturate(CloudRemap(base, BASE_SHAPE_MIN, BASE_SHAPE_MAX, 0.0, 1.0)), worley, worley8, worley16);
+}
+
+// Detail volume: rgb Worley octaves for edge erosion.
+[numthreads(4, 4, 4)]
+void GenerateDetail(uint3 id : SV_DispatchThreadID)
+{
+    float3 p = (id + 0.5) / DETAIL_SIZE;
+    _CloudNoiseOut[id] = float4(WorleyFbm(p, 2), WorleyFbm(p, 4), WorleyFbm(p, 8), 1.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Density
+
+// Density in [0, 1] at a camera relative point. Cheap skips the detail erosion.
+float CloudDensity(float3 relative, float height, bool cheap)
+{
+    float3 world = relative + _WorldSpaceCameraPos + _CloudWind.xyz;
+    float3 uvw = world * _CloudShapeParams.x;
+    float base = _CloudShape.SampleLevel(sampler_CloudLinearRepeat, uvw, 0).r;
+
+    // Large scale weather varies the coverage across the sky.
+    float weather = _CloudShape.SampleLevel(sampler_CloudLinearRepeat, float3(uvw.xz * 0.23, 0.31).xzy, 0).r;
+    float coverage = saturate(_CloudShapeParams.w * lerp(0.75, 1.35, weather));
+    // Rounded bases and tops that thin out, as in cumulus.
+    float profile = saturate(CloudRemap(height, 0.0, 0.08, 0.0, 1.0)) * saturate(CloudRemap(height, 0.35, 1.0, 1.0, 0.0));
+    float density = saturate(CloudRemap(base * profile, 1.0 - coverage, 1.0, 0.0, 1.0));
+    if (density <= 0.0 || cheap)
+        return density;
+
+    float3 detail = _CloudDetail.SampleLevel(sampler_CloudLinearRepeat, (world + _CloudWind.xyz * 0.5) * _CloudShapeParams.y, 0).rgb;
+    float detailFbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
+    // Wispy bottoms, billowy tops.
+    float modifier = lerp(detailFbm, 1.0 - detailFbm, saturate(height * 8.0));
+    return saturate(CloudRemap(density, modifier * _CloudShapeParams.z, 1.0, 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadow
+
+// Transmittance of the main light through the layer above each texel of the cloud base.
+[numthreads(8, 8, 1)]
+void Shadow(uint2 id : SV_DispatchThreadID)
+{
+    uint size = _CloudShadowResolution;
+    if (any(id >= size))
+        return;
+    float2 world = _GRRPCloudShadowParams.xy + ((id + 0.5) / size - 0.5) * _GRRPCloudShadowParams.z;
+    float3 light = _GRRPMainLightDirection.xyz;
+    float rise = max(light.y, 0.05);
+    float thickness = _GRRPCloudLayer.y - _GRRPCloudLayer.x;
+    float stepLength = thickness / rise / SHADOW_STEPS;
+    float3 start = float3(world.x, _GRRPCloudLayer.x, world.y) - _WorldSpaceCameraPos;
+    float depth = 0.0;
+    [loop]
+    for (int i = 0; i < SHADOW_STEPS; i++)
+    {
+        float3 p = start + light * stepLength * (i + 0.5);
+        depth += CloudDensity(p, (i + 0.5) / SHADOW_STEPS, true) * stepLength;
+    }
+    _CloudShadowOut[id] = exp(-depth * _CloudWind.w);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ray march
+
+float HenyeyGreenstein(float cosTheta, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
+}
+
+// Optical depth toward the main light from a point in the layer, with steps growing outward.
+float LightDepth(float3 p, float3 light)
+{
+    float thickness = _GRRPCloudLayer.y - _GRRPCloudLayer.x;
+    float stepLength = thickness * 0.05;
+    float depth = 0.0;
+    float t = 0.0;
+    [unroll]
+    for (int i = 0; i < LIGHT_STEPS; i++)
+    {
+        t += stepLength;
+        float3 q = p + light * t;
+        depth += CloudDensity(q, GRRPCloudHeightFraction(q), i > 2) * stepLength;
+        stepLength *= 1.6;
+    }
+    return depth;
+}
+
+// Sun light scattered toward the camera, approximating multiple scattering with octaves of
+// weaker extinction and softer phase.
+float3 SunScattering(float depth, float cosTheta, float density)
+{
+    float extinction = _CloudWind.w;
+    float g = _CloudLighting.x;
+    float energy = 0.0;
+    float a = 1.0, b = 1.0, c = 1.0;
+    [unroll]
+    for (int octave = 0; octave < 3; octave++)
+    {
+        float phase = lerp(HenyeyGreenstein(cosTheta, g * c), HenyeyGreenstein(cosTheta, -0.25 * c), 0.25);
+        energy += b * phase * exp(-depth * extinction * a);
+        a *= 0.25;
+        b *= 0.5;
+        c *= 0.5;
+    }
+    // Darkens thin edges facing away from the sun.
+    float powder = 1.0 - exp(-density * 2.0);
+    return _CloudSun.rgb * energy * lerp(1.0, powder, 0.5) * 4.0 * PI;
+}
+
+float InterleavedNoise(uint2 pixel, float frame)
+{
+    float2 p = float2(pixel) + frame * 5.588238;
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+// Distance to the farthest surface among the full resolution pixels of a cloud texel.
+float SceneDistance(uint2 id)
+{
+    uint2 pixel = min(id * 2u, (uint2)_GRRPScreenSize.xy - 1u);
+    uint2 far = min(pixel + 1u, (uint2)_GRRPScreenSize.xy - 1u);
+    float depth = min(min(_GRRPDepth[pixel], _GRRPDepth[uint2(far.x, pixel.y)]),
+        min(_GRRPDepth[uint2(pixel.x, far.y)], _GRRPDepth[far]));
+    if (depth <= 0.0)
+        return 1e30;
+    float2 uv = (id + 0.5) * _CloudSize.zw;
+    return length(GRRPReconstructCameraRelativePosition(uv, depth));
+}
+
+[numthreads(8, 8, 1)]
+void Trace(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_CloudSize.xy))
+        return;
+    float2 uv = (id + 0.5) * _CloudSize.zw;
+    float3 direction = normalize(GRRPReconstructCameraRelativePosition(uv, 1.0));
+    float t0, t1;
+    float4 result = float4(0.0, 0.0, 0.0, 1.0);
+    float meanDistance = _GRRPCloudLayer.z;
+    if (GRRPCloudRange(direction, t0, t1))
+    {
+        t1 = min(t1, SceneDistance(id));
+        int steps = (int)_CloudLighting.y;
+        float stepLength = (t1 - t0) / steps;
+        float jitter = InterleavedNoise(id, GRRPFrameIndex());
+        float3 light = _GRRPMainLightDirection.xyz;
+        float cosTheta = dot(direction, light);
+        float extinctionScale = _CloudWind.w;
+        // Sky light from above, from the ambient probe of the sky.
+        float3 skyLight = GRRPSampleSH(float3(0.0, 1.0, 0.0)) * _CloudAmbient.x;
+        float3 scattered = 0.0;
+        float transmittance = 1.0;
+        float weightedDistance = 0.0, weight = 0.0;
+        [loop]
+        for (int i = 0; i < steps && t1 > t0; i++)
+        {
+            float t = t0 + (i + jitter) * stepLength;
+            float3 p = direction * t;
+            float height = GRRPCloudHeightFraction(p);
+            float density = CloudDensity(p, height, false);
+            if (density <= 0.0)
+                continue;
+            float extinction = density * extinctionScale;
+            float3 ambient = skyLight * lerp(0.35, 1.0, height);
+            float3 source = SunScattering(LightDepth(p, light), cosTheta, density) + ambient;
+            float stepTransmittance = exp(-extinction * stepLength);
+            // Energy conserving integration of the in-scattered light over the step.
+            scattered += transmittance * source * (1.0 - stepTransmittance);
+            float absorbed = transmittance * (1.0 - stepTransmittance);
+            weightedDistance += t * absorbed;
+            weight += absorbed;
+            transmittance *= stepTransmittance;
+            if (transmittance < 0.01)
+                break;
+        }
+        // Fade toward the max distance so the layer does not end in a hard edge.
+        float fade = saturate((_GRRPCloudLayer.z - t0) / (_GRRPCloudLayer.z * 0.3));
+        result = float4(scattered * fade, lerp(1.0, transmittance, fade));
+        meanDistance = weight > 1e-4 ? weightedDistance / weight : t1;
+    }
+    _CloudCurrentOut[id] = result;
+    _CloudDistanceOut[id] = meanDistance;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Temporal accumulation
+
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_CloudSize.xy))
+        return;
+    float4 current = _CloudCurrent[id];
+    float historyWeight = _CloudLighting.z;
+    if (historyWeight <= 0.0)
+    {
+        _CloudOutput[id] = current;
+        return;
+    }
+
+    float4 low = current, high = current;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 p = clamp((int2)id + int2(x, y), 0, (int2)_CloudSize.xy - 1);
+            float4 neighbor = _CloudCurrent[p];
+            low = min(low, neighbor);
+            high = max(high, neighbor);
+        }
+
+    float2 uv = (id + 0.5) * _CloudSize.zw;
+    float3 direction = normalize(GRRPReconstructCameraRelativePosition(uv, 1.0));
+    float3 world = _WorldSpaceCameraPos + direction * _CloudDistance[id];
+    float4 previous = mul(_GRRPPrevViewProj, float4(world, 1.0));
+    float2 previousNdc = previous.xy / previous.w;
+#if UNITY_UV_STARTS_AT_TOP
+    previousNdc.y = -previousNdc.y;
+#endif
+    float2 previousUV = previousNdc * 0.5 + 0.5;
+    float4 result = current;
+    if (previous.w > 0.0 && all(previousUV > 0.0) && all(previousUV < 1.0))
+    {
+        float4 history = clamp(_CloudHistory.SampleLevel(sampler_CloudLinearClamp, previousUV, 0), low, high);
+        result = lerp(current, history, historyWeight);
+    }
+    _CloudOutput[id] = result;
+}

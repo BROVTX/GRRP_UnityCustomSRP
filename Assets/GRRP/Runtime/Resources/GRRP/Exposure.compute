@@ -1,0 +1,90 @@
+#pragma kernel BuildHistogram
+#pragma kernel Average
+
+#define BINS 64
+
+Texture2D<float4> _Source;
+RWStructuredBuffer<uint> _Histogram;
+RWStructuredBuffer<float> _GRRPExposure;
+float4 _ExposureParams;
+float4 _ExposureParams2;
+float4 _SourceSize;
+uint _ExposureMode;
+
+groupshared uint gsBins[BINS];
+groupshared float gsWeights[BINS];
+
+uint LuminanceBin(float luminance)
+{
+    float ev = log2(max(luminance, 1e-6));
+    float t = saturate((ev - _ExposureParams.x) / max(_ExposureParams.y - _ExposureParams.x, 1e-3));
+    return min((uint)(t * (BINS - 1) + 0.5), BINS - 1);
+}
+
+[numthreads(16, 16, 1)]
+void BuildHistogram(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    if (index < BINS)
+        gsBins[index] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 coord = id * 4 + 2;
+    if (all(coord < (uint2)_SourceSize.xy))
+    {
+        float3 c = _Source.Load(int3(coord, 0)).rgb;
+        float luminance = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float2 uv = (float2(coord) + 0.5) * _SourceSize.zw - 0.5;
+        float weight = 1.0 + 3.0 * saturate(1.0 - dot(uv, uv) * 2.5);
+        InterlockedAdd(gsBins[LuminanceBin(luminance)], (uint)(weight * 16.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index < BINS && gsBins[index] > 0)
+        InterlockedAdd(_Histogram[index], gsBins[index]);
+}
+
+[numthreads(BINS, 1, 1)]
+void Average(uint index : SV_GroupThreadID)
+{
+    gsWeights[index] = (float)_Histogram[index];
+    _Histogram[index] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index != 0)
+        return;
+
+    float total = 0.0;
+    for (uint i = 0; i < BINS; i++)
+        total += gsWeights[i];
+
+    float low = total * 0.45;
+    float high = total * 0.97;
+    float accumulated = 0.0;
+    float weightedEv = 0.0;
+    float weightSum = 0.0;
+    for (uint b = 0; b < BINS; b++)
+    {
+        float w = gsWeights[b];
+        float start = accumulated;
+        accumulated += w;
+        float usable = max(0.0, min(accumulated, high) - max(start, low));
+        float ev = lerp(_ExposureParams.x, _ExposureParams.y, b / (float)(BINS - 1));
+        weightedEv += usable * ev;
+        weightSum += usable;
+    }
+
+    float averageEv = weightSum > 0.0 ? weightedEv / weightSum : 0.0;
+    float targetEv = clamp(averageEv, _ExposureParams.x, _ExposureParams.y);
+    float currentEv = _GRRPExposure[1];
+    bool reset = _ExposureParams2.w > 0.5 || currentEv != currentEv || currentEv < -100.0 || currentEv > 100.0;
+    if (reset)
+        currentEv = targetEv;
+    else
+    {
+        float speed = targetEv > currentEv ? _ExposureParams.z : _ExposureParams.w;
+        currentEv = lerp(currentEv, targetEv, 1.0 - exp(-speed * _ExposureParams2.x));
+    }
+
+    float exposure = _ExposureMode == 0 ? 0.18 * exp2(_ExposureParams2.y - currentEv) : exp2(_ExposureParams2.y - _ExposureParams2.z);
+    _GRRPExposure[0] = exposure;
+    _GRRPExposure[1] = currentEv;
+}

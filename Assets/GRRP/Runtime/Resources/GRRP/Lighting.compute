@@ -1,0 +1,722 @@
+#pragma kernel DeferredLighting
+#pragma kernel DeferredLightingLocalTemporal GRRP_LOCAL_SHADOW_TEMPORAL
+#pragma kernel DebugView
+#pragma kernel DebugDensity
+#pragma kernel DebugOverdraw
+#pragma kernel PrepareTriangleTint
+#pragma kernel WriteDeferredRRGuides
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+
+#include "Assets/GRRP/ShaderLibrary/IndirectLighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/AmbientOcclusion.hlsl"
+#include "Assets/GRRP/ShaderLibrary/DistanceFieldTrace.hlsl"
+#include "Assets/GRRP/ShaderLibrary/TerrainTrace.hlsl"
+#include "Assets/GRRP/ShaderLibrary/SoftShadow.hlsl"
+#include "Assets/GRRP/ShaderLibrary/LocalLightsRayTraced.hlsl"
+#include "Assets/GRRP/ShaderLibrary/GISurfaceCache.hlsl"
+#include "Assets/GRRP/ShaderLibrary/CloudLayer.hlsl"
+
+// Traced reflections at trace resolution: radiance and the view distance of the traced surface.
+Texture2D<float4> _GRRPReflections;
+float4 _GRRPReflectionParams; // active, pixels per trace pixel, intensity, max roughness
+int _GRRPReflectionDebug;      // nonzero shows the traced reflections instead of the lit image
+
+// Reflected radiance of a pixel: the traced reflection upsampled with depth weights, blending to
+// the environment probe toward the maximum traced roughness.
+float3 ReflectedRadiance(uint2 pixel, float viewDistance, float3 R, float perceptualRoughness, bool debug = false)
+{
+    float3 environment = debug ? 0.0 : GRRPSampleEnvironment(R, perceptualRoughness);
+    if (_GRRPReflectionParams.x <= 0.0)
+        return environment;
+    float maxRoughness = _GRRPReflectionParams.w;
+    float fade = saturate((maxRoughness - perceptualRoughness) / max(0.15 * maxRoughness, 1e-3));
+    if (fade <= 0.0)
+        return environment;
+    uint2 size;
+    _GRRPReflections.GetDimensions(size.x, size.y);
+    float spacing = _GRRPReflectionParams.y;
+    float2 phase = float2(GRRPScreenReflectionPhase((uint)GRRPFrameIndex(), (uint)spacing));
+    float2 coord = GRRPScreenPhasedGridCoord(float2(pixel), float2(size), spacing, phase);
+    int2 base = (int2)floor(coord);
+    float2 f = coord - base;
+    float3 sum = 0.0;
+    float total = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        int2 offset = int2(i & 1, i >> 1);
+        float4 tap = _GRRPReflections.Load(int3(clamp(base + offset, 0, (int2)size - 1), 0));
+        float bilinear = (offset.x ? f.x : 1.0 - f.x) * (offset.y ? f.y : 1.0 - f.y);
+        float weight = tap.a > 0.0 ? bilinear * exp(-abs(tap.a - viewDistance) / (0.02 * viewDistance)) : 0.0;
+        sum += tap.rgb * weight;
+        total += weight;
+    }
+    if (total < 1e-4)
+        return environment;
+    if (debug)
+        return sum / total;
+    return lerp(environment, sum / total * _GRRPReflectionParams.z, fade);
+}
+
+#define TILE GRRP_LIGHT_TILE_SIZE
+
+Texture2D<float4> _GRRPGBuffer0;
+Texture2D<float4> _GRRPGBuffer1;
+Texture2D<float4> _GRRPGBuffer2;
+Texture2D<float> _GRRPDepth;
+Texture2D<uint> _GRRPVisibility;
+Texture2D<uint> _GRRPMaterialMap;
+StructuredBuffer<uint2> _GRRPVisible;
+StructuredBuffer<GRRPCluster> _GRRPClusters;
+StructuredBuffer<GRRPInstance> _GRRPInstances;
+StructuredBuffer<GRRPMeshData> _GRRPMeshes;
+StructuredBuffer<GRRPGroup> _GRRPGroups;
+RWTexture2D<float4> _GRRPColor;
+Texture2D<float4> _GRRPLocalDirect;
+TextureCube<float4> _GRRPSkyRadiance;
+float4 _GRRPSkyParams;
+float _GIDebugExposure;
+
+#include "Assets/GRRP/ShaderLibrary/VolumetricFog.hlsl"
+uint _GRRPDebugView;
+#define DEBUG_RASTER_PATH 13u
+
+#define DEBUG_TRIANGLES 2u
+
+float3 HashColor(uint value)
+{
+    uint h = value * 0x9E3779B9u;
+    h ^= h >> 15;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    return float3(h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF) / 255.0 * 0.8 + 0.2;
+}
+
+Texture2D<uint4> _GRRPTessVisibilityData;
+uint _GRRPTessVisibleBase;
+uint _GRRPTessDebugMode;
+uint _GRRPDebugHasClusters;
+uint4 _Sizes;
+Texture2D<float4> _GRRPTriangleTint;
+RWTexture2D<float4> _GRRPTriangleTintOut;
+
+float3 TriangleColor(uint vis, uint2 pixel)
+{
+    if (vis == 0)
+        return 0.25;
+    uint visibleIndex = GRRPVisibilityIndex(vis);
+    uint2 entry = _GRRPVisible[visibleIndex];
+    uint seed = entry.y * 131u + GRRPVisibilityTriangle(vis) + GRRPEntryList(entry) * 7919u;
+    if (_GRRPTessDebugMode != 0u && visibleIndex >= _GRRPTessVisibleBase)
+        seed ^= _GRRPTessVisibilityData.Load(int3(pixel, 0)).z;
+    return HashColor(seed);
+}
+
+[numthreads(8, 8, 1)]
+void PrepareTriangleTint(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= _Sizes.xy))
+        return;
+    uint vis = _GRRPDebugHasClusters != 0u ? _GRRPVisibility.Load(int3(pixel, 0)) : 0u;
+    _GRRPTriangleTintOut[pixel] = float4(TriangleColor(vis, pixel), 1.0);
+}
+
+float DebugViewDepth(int2 pixel)
+{
+    pixel = clamp(pixel, 0, (int2)_GRRPScreenSize.xy - 1);
+    float deviceDepth = _GRRPDepth.Load(int3(pixel, 0));
+    if (deviceDepth <= 0.0)
+        return 1e6;
+    float3 positionWS = GRRPReconstructWorldPosition((float2(pixel) + 0.5) * _GRRPScreenSize.zw, deviceDepth);
+    return dot(positionWS - _WorldSpaceCameraPos, -UNITY_MATRIX_V[2].xyz);
+}
+
+uint DebugInstance(int2 pixel)
+{
+    pixel = clamp(pixel, 0, (int2)_GRRPScreenSize.xy - 1);
+    uint vis = _GRRPDebugHasClusters != 0u ? _GRRPVisibility.Load(int3(pixel, 0)) : 0u;
+    return vis == 0 ? 0xFFFFFFFFu : GRRPEntryInstance(_GRRPVisible[GRRPVisibilityIndex(vis)]);
+}
+
+bool GeometryEdge(int2 id)
+{
+    float center = DebugViewDepth(id);
+    float left = DebugViewDepth(id - int2(1, 0));
+    float right = DebugViewDepth(id + int2(1, 0));
+    float down = DebugViewDepth(id - int2(0, 1));
+    float up = DebugViewDepth(id + int2(0, 1));
+    float curvature = max(abs(left + right - 2.0 * center), abs(down + up - 2.0 * center));
+    if (curvature > center * 0.02)
+        return true;
+    uint instance = DebugInstance(id);
+    return instance != DebugInstance(id + int2(1, 0)) || instance != DebugInstance(id + int2(0, 1));
+}
+
+
+groupshared uint gsMinDepth;
+groupshared uint gsMaxDepth;
+groupshared uint gsDepthMask;
+groupshared uint gsLightCount;
+groupshared GRRPTileFrustum gsFrustum;
+groupshared uint gsLights[GRRP_MAX_LIGHTS_PER_TILE];
+
+float3 SdfDebugCoverage(uint2 id, float2 uv)
+{
+    float depth = _GRRPDepth[id];
+    if (depth <= 0.0)
+        return 0.0;
+    uint owner = GIScreenOwner(id, _GRRPGBuffer1[id].a);
+    if (owner != kGIUnknownOwner && (owner & 0x01000000u) != 0)
+    {
+        uint slot = owner & 0x00ffffffu;
+        int layer = slot < _GITerrainCount ? _GITerrainLayers[slot] : -1;
+        bool traced = layer >= 0 && (_GITerrainMask & (1u << (uint)layer)) != 0;
+        return traced ? float3(0.0, 0.75, 0.9) : float3(0.9, 0.04, 0.03);
+    }
+    float3 position = (_GRRPCameraOrigin - _SdfSceneOrigin) + GRRPReconstructCameraRelativePosition(uv, depth);
+    int coverage = SdfCoverageAtPosition(position, (int)owner);
+    return coverage == 2 ? float3(0.04, 0.8, 0.24) :
+        coverage == 1 ? float3(1.0, 0.47, 0.04) : float3(0.9, 0.04, 0.03);
+}
+
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+#include "Assets/GRRP/ShaderLibrary/LocalShadowHistory.hlsl"
+#define DeferredLighting DeferredLightingLocalTemporal
+#endif
+
+[numthreads(TILE, TILE, 1)]
+void DeferredLighting(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint2 group : SV_GroupID)
+{
+    if (_GIView.z == 7.0)
+    {
+        if (all(id < (uint2)_GRRPScreenSize.xy))
+            _GRRPColor[id] = float4(SdfDebugCoverage(id, (id + 0.5) * _GRRPScreenSize.zw), 1.0);
+        return;
+    }
+    if (_GIView.z == 1.0 || _GIView.z == 6.0)
+    {
+        if (all(id < (uint2)_GRRPScreenSize.xy))
+        {
+            float2 uv = (id + 0.5) * _GRRPScreenSize.zw;
+#if UNITY_REVERSED_Z
+            const float nearDepth = 1.0, farDepth = 0.0;
+#else
+            const float nearDepth = UNITY_NEAR_CLIP_VALUE, farDepth = 1.0;
+#endif
+            float3 rayStart = GRRPReconstructCameraRelativePosition(uv, nearDepth);
+            float3 rayMid = GRRPReconstructCameraRelativePosition(uv, (nearDepth + farDepth) * 0.5);
+            float3 direction = normalize(rayMid - rayStart);
+            float3 rayEnd = GRRPReconstructCameraRelativePosition(uv, farDepth);
+            float limit = dot(rayEnd - rayStart, direction);
+            limit = limit > 0.0 ? min(limit, 1e6) : 1e6;
+            float3 origin = _GRRPCameraOrigin + rayStart;
+            float distance, footprint;
+            float3 grid;
+            float3 relative = (_GRRPCameraOrigin - _SdfSceneOrigin) + rayStart;
+            int hit = -1;
+            distance = limit;
+            grid = 0.0;
+            if (_GIView.z == 1.0)
+                hit = TraceMeshDistanceFields(relative, direction, limit, false, distance, grid, footprint);
+            else if (_SdfClipmapCount > 0)
+                hit = TraceGlobalDistanceField(relative, direction, 0.0, limit, distance, grid, footprint);
+            float terrainDistance;
+            int tile = GRRPTraceTerrain(origin, direction, distance, false, terrainDistance);
+            float3 color = 0.0;
+            if (tile >= 0)
+            {
+                GRRPTerrain terrain = _GRRPTerrains[tile];
+                float2 terrainUV = GRRPTerrainTraceUV(terrain, origin + direction * terrainDistance);
+                color = GRRPTerrainTraceNormal(terrain, terrainUV) * 0.5 + 0.5;
+            }
+            else if (hit >= 0)
+                color = _GIView.z == 1.0 ? SdfDiffuse(_SdfSurfaces[hit], grid)
+                    : GRRPDistanceFieldNormal(_SdfSurfaces[hit], grid, direction) * 0.5 + 0.5;
+            _GRRPColor[id] = float4(color, 1.0);
+        }
+        return;
+    }
+    float3 camRight = UNITY_MATRIX_V[0].xyz;
+    float3 camUp = UNITY_MATRIX_V[1].xyz;
+    float3 camForward = -UNITY_MATRIX_V[2].xyz;
+    bool isOrtho = unity_OrthoParams.w > 0.5;
+    if (index == 0)
+    {
+        gsMinDepth = 0x7F7FFFFF;
+        gsMaxDepth = 0;
+        gsDepthMask = 0;
+        gsLightCount = 0;
+        float2 tileMin = float2(group * TILE) * _GRRPScreenSize.zw;
+        float2 tileMax = min(float2(group * TILE + TILE) * _GRRPScreenSize.zw, 1.0);
+        gsFrustum = GRRPComputeTileFrustum(tileMin, tileMax, camRight, camUp, camForward, isOrtho);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    bool inside = all(id < (uint2)_GRRPScreenSize.xy);
+    float deviceDepth = inside ? _GRRPDepth.Load(int3(id, 0)) : 0.0;
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float3 position = GRRPReconstructCameraRelativePosition(uv, deviceDepth);
+    float3 positionWS = position + _GRRPCameraOrigin;
+    float viewDepth = deviceDepth > 0.0 ? max(dot(position, camForward), 1e-4) : 0.0;
+    if (deviceDepth > 0.0)
+    {
+        InterlockedMin(gsMinDepth, asuint(viewDepth));
+        InterlockedMax(gsMaxDepth, asuint(viewDepth));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint lightCount = (uint)_GRRPLightCounts.x;
+    bool fastLocalActive = _GRRPLightCounts.w > 0.5;
+    uint lightStart = fastLocalActive ? (uint)_GRRPLightCounts.z : 0u;
+    bool localRtActive = _LocalRtParams.x > 0.0;
+    if (lightStart < lightCount && gsMaxDepth > 0)
+    {
+        float minDepth = asfloat(gsMinDepth);
+        float maxDepth = asfloat(gsMaxDepth);
+        float invDepthRange = 32.0 / max(maxDepth - minDepth, 1e-4);
+        if (deviceDepth > 0.0)
+            InterlockedOr(gsDepthMask, GRRPDepthSliceBit(viewDepth, minDepth, invDepthRange));
+        GroupMemoryBarrierWithGroupSync();
+
+        uint tileDepthMask = gsDepthMask;
+        GRRPTileFrustum frustum = gsFrustum;
+        for (uint l = lightStart + index; l < lightCount; l += TILE * TILE)
+        {
+            GRRPPunctualLight light = _GRRPPunctualLights[l];
+            if (fastLocalActive && localRtActive && (light.flags & GRRP_LIGHT_RT_MASK) != 0u)
+                continue;
+            if (!GRRPTestLightTile(light, frustum, camRight, camUp, camForward, isOrtho, minDepth, maxDepth, invDepthRange, tileDepthMask))
+                continue;
+            uint slot;
+            InterlockedAdd(gsLightCount, 1, slot);
+            if (slot < GRRP_MAX_LIGHTS_PER_TILE)
+                gsLights[slot] = l;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!inside)
+        return;
+
+    float4 emission = _GRRPColor[id];
+    if (deviceDepth <= 0.0)
+    {
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+        _GRRPLocalShadowHistoryOutput[id] = 0u;
+#endif
+        if (_GIView.z > 1.0 || _AOConfig.w > 0.0)
+        {
+            _GRRPColor[id] = float4(0, 0, 0, 1);
+            return;
+        }
+        float3 background = emission.rgb;
+        float3 dir = normalize(positionWS - _WorldSpaceCameraPos);
+        if (_GRRPSkyParams.x > 0.5)
+        {
+            background = _GRRPSkyRadiance.SampleLevel(sampler_LinearClamp, dir, 0).rgb;
+            float cosSun = dot(dir, _GRRPMainLightDirection.xyz);
+            float sunCos = cos(0.00465 * max(_GRRPSkyParams.y, 0.01));
+            float disk = smoothstep(sunCos - 0.00002, sunCos + 0.00002, cosSun);
+            float horizon = saturate(dir.y * 20.0 + 0.5);
+            background += _GRRPMainLightColor.rgb * disk * horizon * 4000.0 * saturate(_GRRPSkyParams.y);
+        }
+        background = GRRPApplyClouds(background, dir, 1e30, (id + 0.5) * _GRRPScreenSize.zw);
+        _GRRPColor[id] = float4(GRRPApplyFog(background, positionWS, uv, true), 1.0);
+        return;
+    }
+
+    float4 encodedSurface = _GRRPGBuffer1.Load(int3(id, 0));
+    GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0.Load(int3(id, 0)), encodedSurface, _GRRPGBuffer2.Load(int3(id, 0)));
+    bool injectAO = _AOConfig.z == GRRP_AO_GI_INJECTION;
+    float2 ambientOcclusion = float2(1.0, 0.0);
+    if (_GIView.z == 0.0 || (_GIView.z == 2.0 && injectAO))
+        ambientOcclusion = GRRPAmbientOcclusion(id, g.normalWS, positionWS, g.shadingModel);
+    float visibility = GRRPAmbientVisibility(ambientOcclusion.x);
+    bool lit = g.shadingModel != GRRP_SHADING_NONE && g.shadingModel != GRRP_SHADING_UNLIT;
+    bool shadeSurface = _GIView.z == 0.0 && _AOConfig.w == 0.0;
+    bool showOcclusion = _AOConfig.w == 1.0 || (_GIView.z == 2.0 && injectAO);
+    float3 N = g.normalWS;
+    float3 L = _GRRPMainLightDirection.xyz;
+    bool foliage = g.shadingModel == GRRP_SHADING_FOLIAGE;
+    bool indirect = _GIView.w > 0.0;
+    float shadow = 1.0;
+    if (lit && (shadeSurface || (showOcclusion && visibility < 1.0)))
+    {
+        bool covered = GRRPTrySoftShadow(id, positionWS, N, g.shadingModel, shadow);
+        if (covered)
+            shadow = min(shadow, GRRPRegularCasterShadow(positionWS, N, L));
+        else
+            shadow = GRRPMainLightShadow(positionWS, N, L, covered);
+        bool hasSun = any(_GRRPMainLightColor.rgb > 0.0);
+        float facing = dot(N, L);
+        // Reuse the directional shadow used by lighting. Facing away from the light
+        // counts as shade, including the wrap/transmission rule for foliage.
+        bool receivesSun = facing > 0.0 || (foliage && (facing > -0.5 || g.translucency > 0.0));
+        if (hasSun && receivesSun)
+            visibility = lerp(visibility, 1.0, saturate(shadow));
+    }
+    if (_GIView.z > 1.0)
+    {
+        float4 indirect = GRRPIndirectSample(id, g.normalWS, positionWS, g.shadingModel, encodedSurface.a <= 0.1);
+        float3 debugColor = indirect.rgb;
+        if (_GIView.z == 9.0)
+            debugColor = LinearToSRGB(saturate(debugColor));
+        else if (_GIView.z == 5.0 || _GIView.z == 8.0)
+            debugColor = saturate(debugColor);
+        else if (_GIView.z != 3.0)
+        {
+            if (_GIView.z == 2.0)
+            {
+                float indirectVisibility = g.occlusion * (injectAO ? visibility : 1.0);
+                debugColor = lit ? debugColor * (_GIConfig.w * indirectVisibility) * g.albedo * (1.0 - g.metallic) : 0.0;
+            }
+            debugColor *= _GIDebugExposure;
+            debugColor = LinearToSRGB(debugColor / (1.0 + max(debugColor.r, max(debugColor.g, debugColor.b))));
+        }
+        else
+        {
+            debugColor = indirect.aaa;
+        }
+        _GRRPColor[id] = float4(debugColor, 1.0);
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+        _GRRPLocalShadowHistoryOutput[id] = 0u;
+#endif
+        return;
+    }
+    if (_AOConfig.w > 0.0)
+    {
+        float value = _AOConfig.w == 2.0 ? ambientOcclusion.y : visibility;
+        _GRRPColor[id] = float4(value.xxx, 1.0);
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+        _GRRPLocalShadowHistoryOutput[id] = 0u;
+#endif
+        return;
+    }
+    bool triangleDebug = _GRRPDebugView == DEBUG_TRIANGLES;
+    if (triangleDebug)
+    {
+        g.albedo = _GRRPTriangleTint.Load(int3(id, 0)).rgb;
+        g.metallic = 0.0;
+        g.specular = 0.5;
+        g.smoothness = 0.2;
+        emission = 0.0;
+    }
+    float3 V = normalize(-position);
+    float3 color = emission.rgb;
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+    uint4 localHistory = 0u;
+#endif
+
+    if (g.shadingModel == GRRP_SHADING_UNLIT || g.shadingModel == GRRP_SHADING_NONE)
+    {
+        color += g.shadingModel == GRRP_SHADING_UNLIT ? g.albedo : 0.0;
+    }
+    else
+    {
+        BRDFData brdf = GRRPBRDFData(g.albedo, g.metallic, g.smoothness, g.specular);
+        float cloudShadow = GRRPCloudShadow(positionWS, L);
+        float skyLight = GRRPCloudSkyLight();
+        color += GRRPDirectLighting(brdf, N, V, L, _GRRPMainLightColor.rgb * (shadow * cloudShadow), g.shadingModel, g.translucency);
+        float indirectVisibility = g.occlusion * (injectAO ? visibility : 1.0);
+        float3 irradiance = 0.0;
+        float3 reflection = ReflectedRadiance(id, length(positionWS - _GRRPCameraOrigin), reflect(-V, N), brdf.perceptualRoughness);
+        if (indirect)
+        {
+            irradiance = GRRPIndirectSample(id, N, positionWS, g.shadingModel, encodedSurface.a <= 0.1).rgb;
+            color += brdf.diffuse * (indirectVisibility * _GIConfig.w * skyLight) * irradiance;
+            // GI covers diffuse light only; traced reflections add the specular part.
+            if (_GRRPReflectionParams.x > 0.0)
+                color += GRRPSpecularAmbient(brdf, N, V, indirectVisibility, reflection);
+        }
+        else
+            color += GRRPAmbientLighting(brdf, N, V, indirectVisibility, g.shadingModel, g.translucency, reflection) * skyLight;
+
+        bool cache = indirect && !foliage && !triangleDebug && GISurfaceCachePixel(id);
+        float3 directDiffuse = cache ? saturate(dot(N, L)) * _GRRPMainLightColor.rgb * (shadow * _GISurfaceCacheConfig.y) : 0.0;
+        float3 localFastColor = fastLocalActive ? _GRRPLocalDirect.Load(int3(id, 0)).rgb : 0.0;
+        color += localFastColor;
+        uint count = min(gsLightCount, (uint)GRRP_MAX_LIGHTS_PER_TILE);
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+        GRRPLocalShadowHistoryGather previous = (GRRPLocalShadowHistoryGather)0;
+        float phase = frac(GRRPFrameIndex() * 0.618033989) - 0.5;
+        float dither = InterleavedGradientNoise(float2(id), (int)GRRPFrameIndex());
+#endif
+        [loop]
+        for (uint l = 0; l < count; l++)
+        {
+            GRRPPunctualLight light = _GRRPPunctualLights[gsLights[l]];
+            if (light.shadowFaceBase == 0u && localRtActive && (light.flags & GRRP_LIGHT_RT_MASK) != 0u)
+            {
+                float3 localDiff, localSpec;
+                GRRPPunctualUnshadowedSplit(light, brdf, positionWS, N, V, g.shadingModel, g.translucency, localDiff, localSpec);
+                if (!any(localDiff > 0.0) && !any(localSpec > 0.0))
+                    continue;
+                float3 rtDiffVis = GRRPSampleLocalRtVisibility(id);
+                float3 rtSpecVis = GRRPSampleLocalRtSpecVisibility(id);
+                color += brdf.diffuse * (localDiff * rtDiffVis) + localSpec * rtSpecVis;
+                if (cache)
+                    directDiffuse += localDiff * (rtDiffVis * PI);
+                continue;
+            }
+            float3 localIrradiance;
+            float3 localColor = GRRPPunctualUnshadowed(light, brdf, positionWS, N, V, g.shadingModel, g.translucency, localIrradiance);
+            if (!any(localIrradiance > 0.0) && !any(localColor > 0.0))
+                continue;
+            if (light.shadowFaceBase != 0u)
+            {
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+                bool pcss = light.sourceRadius > 0.0;
+                float localVisibility = GRRPLocalLightShadow(light, positionWS, N, pcss ? phase : 0.0);
+                if (pcss)
+                {
+                    if (localHistory.w == 0u)
+                    {
+                        bool voxel = abs(encodedSurface.a - GRRP_VOXEL_GBUFFER_MARKER) < 0.1;
+                        previous = GRRPReadLocalShadowHistory(id, position, N, voxel);
+                    }
+                    uint slot = (light.shadowFaceBase - 1u) / 6u;
+                    localVisibility = GRRPAccumulateLocalShadow(localVisibility, slot, previous, dither, localHistory);
+                }
+#else
+                float localVisibility = GRRPLocalLightShadow(light, positionWS, N);
+#endif
+                localColor *= localVisibility;
+                localIrradiance *= localVisibility;
+            }
+            color += localColor;
+            if (cache)
+                directDiffuse += localIrradiance;
+        }
+
+        if (cache)
+        {
+            float3 radiance = emission.rgb + brdf.diffuse * (directDiffuse / PI + 0.72 * g.occlusion * irradiance) + localFastColor;
+            uint owner = GIScreenOwner(id, _GRRPGBuffer1[id].a);
+            WriteGISurfaceCache(positionWS, N, owner, radiance);
+        }
+
+        if (!injectAO && visibility < 1.0)
+            color = lerp(emission.rgb, color, visibility);
+    }
+
+#if defined(GRRP_LOCAL_SHADOW_TEMPORAL)
+    GRRPWriteLocalShadowHistory(id, deviceDepth, encodedSurface.rg, localHistory);
+#endif
+    float3 toSurface = positionWS - _WorldSpaceCameraPos;
+    color = GRRPApplyClouds(color, normalize(toSurface), length(toSurface), (id + 0.5) * _GRRPScreenSize.zw);
+    color = GRRPApplyFog(color, positionWS, uv, false);
+    if (_GRRPReflectionDebug != 0 && _GRRPReflectionParams.x > 0.0)
+        color = ReflectedRadiance(id, length(positionWS - _GRRPCameraOrigin), 0.0, 0.0, true);
+    _GRRPColor[id] = float4((any(isnan(color)) || any(isinf(color))) ? 0.0 : color, 1.0);
+}
+
+
+float3 LevelColor(float level)
+{
+    static const float3 kColors[8] = { float3(0.15, 0.35, 1.0), float3(0.1, 0.8, 0.9), float3(0.2, 0.85, 0.3), float3(0.85, 0.9, 0.2), float3(1.0, 0.6, 0.1), float3(1.0, 0.25, 0.1), float3(0.85, 0.1, 0.55), float3(0.6, 0.2, 0.9) };
+    return kColors[min((uint)level, 7u)];
+}
+
+float3 Heat(float t)
+{
+    t = saturate(t);
+    return saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
+}
+
+groupshared uint2 gsDensity[64];
+
+[numthreads(8, 8, 1)]
+void DebugDensity(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    bool inside = all(id < (uint2)_GRRPScreenSize.xy);
+    uint vis = inside && _GRRPDebugHasClusters != 0u ? _GRRPVisibility.Load(int3(id, 0)) : 0u;
+    uint micro = 0u;
+    if (vis != 0u && _GRRPTessDebugMode != 0u && GRRPVisibilityIndex(vis) >= _GRRPTessVisibleBase)
+        micro = (_GRRPTessVisibilityData.Load(int3(id, 0)).y >> 20u) + 1u;
+    gsDensity[index] = uint2(vis, micro);
+    GroupMemoryBarrierWithGroupSync();
+    uint unique = 0;
+    for (uint i = 0; i < 64; i++)
+    {
+        uint2 v = gsDensity[i];
+        if (v.x == 0u)
+            continue;
+        bool first = true;
+        for (uint j = 0; j < i && first; j++)
+            first = any(gsDensity[j] != v);
+        unique += first ? 1u : 0u;
+    }
+    if (!inside)
+        return;
+    float deviceDepth = _GRRPDepth.Load(int3(id, 0));
+    float3 color = vis != 0 ? Heat(log2(1.0 + unique) / 6.0) : (deviceDepth > 0.0 ? float3(0.15, 0.15, 0.15) : 0.0);
+    _GRRPColor[id] = float4(color, 1.0);
+}
+
+Texture2D<uint> _GRRPOverdraw;
+
+// Shaded fragments per pixel: blue 1, green 4, yellow 8, red 16 and more.
+[numthreads(8, 8, 1)]
+void DebugOverdraw(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+    uint count = _GRRPOverdraw[id];
+    float3 color = count == 0u ? 0.0 : Heat(saturate(log2((float)count) / 4.0));
+    _GRRPColor[id] = float4(color, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void DebugView(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+    float3 color = 0.0;
+    uint vis = _GRRPDebugHasClusters != 0u ? _GRRPVisibility.Load(int3(id, 0)) : 0u;
+    float deviceDepth = _GRRPDepth.Load(int3(id, 0));
+    GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0.Load(int3(id, 0)), _GRRPGBuffer1.Load(int3(id, 0)), _GRRPGBuffer2.Load(int3(id, 0)));
+    float shade = deviceDepth > 0.0 ? saturate(dot(g.normalWS, normalize(float3(0.4, 0.8, 0.3))) * 0.6 + 0.4) : 0.0;
+
+    if (_GRRPDebugView == 1 || _GRRPDebugView == 2 || _GRRPDebugView == 3 || _GRRPDebugView == 5 || _GRRPDebugView == 6 || _GRRPDebugView == DEBUG_RASTER_PATH)
+    {
+        if (vis != 0)
+        {
+            uint visibleIndex = GRRPVisibilityIndex(vis);
+            uint2 entry = _GRRPVisible[visibleIndex];
+            uint list = GRRPEntryList(entry);
+            if (_GRRPDebugView == 1) color = HashColor(entry.y + list * 7919u);
+            else if (_GRRPDebugView == 2) color = TriangleColor(vis, id);
+            else if (_GRRPDebugView == 3) color = HashColor(GRRPOwnerInstance(_GRRPInstances[GRRPEntryInstance(entry)], GRRPEntryInstance(entry)));
+            else if (_GRRPDebugView == DEBUG_RASTER_PATH)
+            {
+                color = visibleIndex >= _GRRPTessVisibleBase ? float3(0.12, 0.95, 0.95) :
+                    GRRPEntryImpostor(entry) ? float3(0.82, 0.26, 1.0) :
+                    list == GRRP_LIST_VOXEL ? float3(0.22, 1.0, 0.32) :
+                    GRRPEntrySoftwareTriangle(entry) ? float3(1.0, 0.48, 0.10) : float3(0.20, 0.62, 1.0);
+            }
+            else if (_GRRPDebugView == 5)
+            {
+                float level = 0.0;
+                if (!GRRPEntryImpostor(entry) && (list == GRRP_LIST_OPAQUE || list == GRRP_LIST_MASKED))
+                {
+                    GRRPCluster cluster = _GRRPClusters[entry.y];
+                    if (cluster.refined >= 0)
+                    {
+                        GRRPMeshData mesh = _GRRPMeshes[_GRRPInstances[GRRPEntryInstance(entry)].meshIndex];
+                        level = 1.0 + GRRPGroupDepth(_GRRPGroups[mesh.groupOffset + (uint)cluster.refined].pageAndDepth);
+                    }
+                }
+                color = list == GRRP_LIST_VOXEL ? float3(0.2, 1.0, 0.3) : LevelColor(level);
+            }
+            else color = list == GRRP_LIST_OPAQUE ? float3(0.8, 0.8, 0.8) : list == GRRP_LIST_MASKED ? float3(1.0, 0.8, 0.2) : list == GRRP_LIST_VOXEL ? float3(0.2, 1.0, 0.3) : float3(0.6, 0.4, 0.2);
+            if (_GRRPDebugView != DEBUG_TRIANGLES)
+                color *= shade;
+        }
+        else if (deviceDepth > 0.0)
+        {
+            color = float3(0.25, 0.25, 0.25) * shade;
+        }
+    }
+    else if (_GRRPDebugView == 4)
+    {
+        uint material = _GRRPMaterialMap.Load(int3(id, 0));
+        color = material != 0xFFFF ? HashColor(material + 17u) * shade : (deviceDepth > 0.0 ? 0.25 * shade : 0.0);
+    }
+    else if (_GRRPDebugView == 7) color = g.albedo;
+    else if (_GRRPDebugView == 8) color = g.normalWS * 0.5 + 0.5;
+    else if (_GRRPDebugView == 9) color = 1.0 - g.smoothness;
+    else if (_GRRPDebugView == 10 && deviceDepth > 0.0)
+    {
+        float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+        float3 positionWS = GRRPReconstructWorldPosition(uv, deviceDepth);
+        float shadow;
+        if (GRRPTrySoftShadow(id, positionWS, g.normalWS, g.shadingModel, shadow))
+        {
+            shadow = min(shadow, GRRPRegularCasterShadow(positionWS, g.normalWS, _GRRPMainLightDirection.xyz));
+            _GRRPColor[id] = float4(shadow.xxx, 1.0);
+            return;
+        }
+        int cascade = GRRPSelectCascade(positionWS);
+        shadow = GRRPMainLightShadow(positionWS, g.normalWS, _GRRPMainLightDirection.xyz);
+        if (_GRRPShadowParams.y > 0.5)
+        {
+            int level;
+            GRRPVirtualShadow(positionWS, g.normalWS, _GRRPMainLightDirection.xyz, level);
+            float3 tint = level >= 0 ? HashColor((uint)level * 7u + 3u) : float3(1.0, 0.0, 1.0);
+            color = tint * (0.35 + 0.65 * shadow);
+        }
+        else if (cascade >= 0 && _GRRPShadowParams.x > 0.5)
+        {
+            float3 coord = GRRPShadowCoord(positionWS, g.normalWS, _GRRPMainLightDirection.xyz, cascade);
+            float stored = _GRRPShadowAtlas.SampleLevel(sampler_PointClamp, coord.xy, 0);
+            color = float3(shadow, saturate(stored * 4.0), saturate(coord.z * 4.0));
+        }
+        else
+        {
+            color = float3(shadow, 0.0, 1.0);
+        }
+    }
+    if (_GRRPDebugView == DEBUG_TRIANGLES && deviceDepth > 0.0 && GeometryEdge(int2(id)))
+        color = 0.0;
+    _GRRPColor[id] = float4(color, 1.0);
+}
+
+Texture2D<float> _GRRPReflectionHitDist;
+int _GRRPReflectionHitDistValid;
+RWTexture2D<float4> _GRRPRRDiffuseAlbedo;
+RWTexture2D<float4> _GRRPRRSpecularAlbedo;
+RWTexture2D<float4> _GRRPRRNormalRoughness;
+RWTexture2D<float> _GRRPRRSpecularHitDist;
+
+[numthreads(8, 8, 1)]
+void WriteDeferredRRGuides(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+
+    float deviceDepth = _GRRPDepth.Load(int3(id, 0));
+    if (deviceDepth <= 0.0)
+    {
+        _GRRPRRDiffuseAlbedo[id] = float4(0.0, 0.0, 0.0, 1.0);
+        _GRRPRRSpecularAlbedo[id] = float4(0.0, 0.0, 0.0, 1.0);
+        _GRRPRRNormalRoughness[id] = float4(0.0, 0.0, 0.0, 1.0);
+        _GRRPRRSpecularHitDist[id] = 0.0;
+        return;
+    }
+
+    GBufferData g = GRRPDecodeGBuffer(
+        _GRRPGBuffer0.Load(int3(id, 0)),
+        _GRRPGBuffer1.Load(int3(id, 0)),
+        _GRRPGBuffer2.Load(int3(id, 0)));
+
+    if (g.shadingModel == GRRP_SHADING_UNLIT || g.shadingModel == GRRP_SHADING_NONE)
+    {
+        float3 unlitAlbedo = g.shadingModel == GRRP_SHADING_UNLIT ? saturate(g.albedo) : 0.0;
+        _GRRPRRDiffuseAlbedo[id] = float4(unlitAlbedo, 1.0);
+        _GRRPRRSpecularAlbedo[id] = float4(0.0, 0.0, 0.0, 1.0);
+        _GRRPRRNormalRoughness[id] = float4(g.normalWS, 1.0);
+        _GRRPRRSpecularHitDist[id] = 0.0;
+        return;
+    }
+
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float3 position = GRRPReconstructCameraRelativePosition(uv, deviceDepth);
+    float3 V = normalize(-position);
+    float3 N = g.normalWS;
+    if (dot(N, V) < 0.0 && g.shadingModel == GRRP_SHADING_FOLIAGE)
+        N = -N;
+
+    BRDFData brdf = GRRPBRDFData(g.albedo, g.metallic, g.smoothness, g.specular);
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 specAlbedo = GRRPEnvBRDFApprox2(brdf.f0, brdf.roughness, NdotV);
+    float hitDist = _GRRPReflectionHitDistValid != 0 ? _GRRPReflectionHitDist.Load(int3(id, 0)) : 0.0;
+    hitDist = (isfinite(hitDist) && hitDist > 0.0) ? hitDist : 0.0;
+
+    _GRRPRRDiffuseAlbedo[id] = float4(saturate(brdf.diffuse), 1.0);
+    _GRRPRRSpecularAlbedo[id] = float4(saturate(specAlbedo), 1.0);
+    _GRRPRRNormalRoughness[id] = float4(N, saturate(brdf.perceptualRoughness));
+    _GRRPRRSpecularHitDist[id] = hitDist;
+}

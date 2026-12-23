@@ -1,0 +1,235 @@
+#pragma kernel PrepareTessellation
+#pragma kernel BuildTessellationPatches
+#pragma only_renderers d3d11
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryFetch.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/RasterLists.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/TessellationData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/ViewData.hlsl"
+
+ByteAddressBuffer _GRRPTessCullCounters;
+RWByteAddressBuffer _GRRPTessDrawArgs;
+RWByteAddressBuffer _GRRPTessDispatchArgs;
+RWStructuredBuffer<uint2> _GRRPTessPatches;
+Texture2D<float> _GRRPHiZ;
+uint _GRRPTessVisibleBase;
+static const uint kCandidateOffset = 16u;
+
+groupshared float3 gsTessPositions[GRRP_MAX_CLUSTER_VERTICES];
+groupshared uint3 gsTriangleIndices[GRRP_MAX_CLUSTER_TRIANGLES];
+groupshared uint3 gsTriangleLevels[GRRP_MAX_CLUSTER_TRIANGLES];
+groupshared uint gsPatchEnd[GRRP_MAX_CLUSTER_TRIANGLES];
+groupshared uint gsHasCoarsePatches;
+groupshared uint gsMaxLevel;
+groupshared uint gsKeep;
+groupshared uint gsOutputBase;
+
+[numthreads(1, 1, 1)]
+void PrepareTessellation()
+{
+    uint count = min(_GRRPTessCullCounters.Load(4 * (C_VISIBLE + GRRP_LIST_TESSELLATED)), GRRP_TESS_CLUSTER_CAPACITY);
+    _GRRPTessDrawArgs.Store4(0, uint4(3, 0, 0, 0));
+    _GRRPTessDrawArgs.Store(kCandidateOffset, 0u);
+    _GRRPTessDispatchArgs.Store3(0, uint3(count, 1, 1));
+}
+
+bool TessFrustumReject(float3 center, float3 extent)
+{
+    [unroll]
+    for (uint plane = 0; plane < 6; plane++)
+    {
+        float4 p = _Planes[plane];
+        if (dot(p.xyz, center) + p.w + dot(abs(p.xyz), extent) < -1e-4)
+            return true;
+    }
+    return false;
+}
+
+bool TessHiZReject(float3 center, float3 extent)
+{
+    // This view's HZB contains only exact opaque/masked depth and genuinely
+    // covered foliage pixels. In reversed Z each texel holds farthest depth.
+    float4 clip = mul(_ViewProj, float4(center, 1.0));
+    float4 reach = float4(dot(abs(_ViewProj[0].xyz), extent), dot(abs(_ViewProj[1].xyz), extent),
+        dot(abs(_ViewProj[2].xyz), extent), dot(abs(_ViewProj[3].xyz), extent));
+    float wMin = clip.w - reach.w;
+    if (wMin <= 1e-4)
+        return false;
+
+    float nearest = (clip.z + reach.z) / wMin;
+    if (!isfinite(nearest) || nearest >= 1.0)
+        return false;
+
+    // Interval projection encloses the displaced AABB without projecting all eight corners.
+    float2 invW = rcp(float2(wMin, clip.w + reach.w));
+    float2 lo = clip.xy - reach.xy;
+    float2 hi = clip.xy + reach.xy;
+    lo = min(lo * invW.x, lo * invW.y);
+    hi = max(hi * invW.x, hi * invW.y);
+
+    uint2 screen = (uint2)_HiZParams.xy;
+    float2 uvMin = saturate(float2(lo.x, -hi.y) * 0.5 + 0.5);
+    float2 uvMax = saturate(float2(hi.x, -lo.y) * 0.5 + 0.5);
+    uint2 pixelMin = min((uint2)(uvMin * screen), screen - 1u);
+    uint2 pixelMax = min((uint2)(uvMax * screen), screen - 1u);
+    uint2 size = pixelMax - pixelMin + 1u;
+
+    // A footprint of at most one mip texel in size touches at most four texels.
+    uint footprint = max(size.x, size.y);
+    uint mip = footprint > 1u ? (uint)firstbithigh(footprint - 1u) + 1u : 0u;
+    if (mip >= (uint)_HiZParams.z)
+        return false;
+    uint2 last = max(screen >> mip, 1u) - 1u;
+    uint2 p0 = min(pixelMin >> mip, last);
+    uint2 p1 = min(pixelMax >> mip, last);
+    float farthest = min(
+        min(_GRRPHiZ.Load(int3(p0, mip)), _GRRPHiZ.Load(int3(p1.x, p0.y, mip))),
+        min(_GRRPHiZ.Load(int3(p0.x, p1.y, mip)), _GRRPHiZ.Load(int3(p1, mip))));
+    return nearest + 2e-6 < farthest;
+}
+
+bool KeepTessPatch(uint sourceTri, uint patchIndex, uint3 levels, float3 displacement)
+{
+    uint3 ids = gsTriangleIndices[sourceTri];
+    float3 a = gsTessPositions[ids.x], b = gsTessPositions[ids.y], c = gsTessPositions[ids.z];
+    uint level = GRRPTessGridLevel(levels);
+    if (level != 0u)
+    {
+        uint grid = 1u << level;
+        uint3 p = GRRPTessSnapBoundary(GRRPTessGridVertex(patchIndex, 0u, grid), level, levels);
+        uint3 q = GRRPTessSnapBoundary(GRRPTessGridVertex(patchIndex, 1u, grid), level, levels);
+        uint3 r = GRRPTessSnapBoundary(GRRPTessGridVertex(patchIndex, 2u, grid), level, levels);
+        if (!GRRPTessPositiveArea(int2(p.yz), int2(q.yz), int2(r.yz)))
+            return false;
+
+        // Interpolate offsets from a corner to avoid repeatedly weighting translations.
+        float3 origin = a;
+        float3 ab = b - a, ac = c - a;
+        float invGrid = rcp((float)grid);
+        a = origin + (ab * p.y + ac * p.z) * invGrid;
+        b = origin + (ab * q.y + ac * q.z) * invGrid;
+        c = origin + (ab * r.y + ac * r.z) * invGrid;
+    }
+    float3 lo = min(a, min(b, c)), hi = max(a, max(b, c));
+    float3 center = lo + (hi - lo) * 0.5;
+    float3 extent = (hi - lo) * 0.5 + displacement;
+    if (TessFrustumReject(center, extent))
+        return false;
+    [branch]
+    if ((_ViewFlags & GRRP_VIEW_POST_PASS) != 0u && _HiZParams.z >= 1.0)
+        return !TessHiZReject(center, extent);
+    return true;
+}
+
+[numthreads(GRRP_MAX_CLUSTER_TRIANGLES, 1, 1)]
+void BuildTessellationPatches(uint group : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint visible = _GRRPTessVisibleBase + group;
+    uint2 entry = _GRRPVisible[visible];
+    GRRPInstance instance = _GRRPInstances[GRRPEntryInstance(entry)];
+    GRRPCluster cluster = _GRRPClusters[entry.y];
+    uint vertexCount = min(GRRPClusterVertexCount(cluster.counts), GRRP_MAX_CLUSTER_VERTICES);
+    uint triangleCount = vertexCount > 0u ? min(GRRPClusterTriangleCount(cluster.counts), GRRP_MAX_CLUSTER_TRIANGLES) : 0u;
+    GRRPClusterCodec codec = GRRPLoadCodec(GRRPClusterAddress(cluster, _GRRPMeshes[instance.meshIndex]), vertexCount);
+
+    if (tid == 0u)
+    {
+        gsHasCoarsePatches = 0u;
+        uint count = min(_GRRPTessCullCounters.Load(4 * (C_VISIBLE + GRRP_LIST_TESSELLATED)), GRRP_TESS_CLUSTER_CAPACITY);
+        uint patchesPerTriangle = GRRP_TESS_PATCH_CAPACITY / max(1u, count * GRRP_MAX_CLUSTER_TRIANGLES);
+        gsMaxLevel = min((uint)firstbithigh(patchesPerTriangle) / 2u, GRRP_TESS_MAX_COARSE_LEVEL);
+    }
+    if (tid < vertexCount)
+        gsTessPositions[tid] = GRRPTessLodPoint(instance, GRRPLoadPosition(codec, tid));
+    GroupMemoryBarrierWithGroupSync();
+
+    uint count = 0u;
+    if (tid < triangleCount)
+    {
+        uint3 ids = min(GRRPLoadTriangle(codec, tid), vertexCount - 1u);
+        uint3 levels = 0u;
+        if (gsMaxLevel != 0u)
+        {
+            float3 a = gsTessPositions[ids.x], b = gsTessPositions[ids.y], c = gsTessPositions[ids.z];
+            levels = uint3(GRRPTessCoarseLevel(b, c, gsMaxLevel), GRRPTessCoarseLevel(c, a, gsMaxLevel),
+                GRRPTessCoarseLevel(a, b, gsMaxLevel));
+        }
+        uint level = GRRPTessGridLevel(levels);
+        count = 1u << (2u * level);
+        gsTriangleIndices[tid] = ids;
+        gsTriangleLevels[tid] = levels;
+        if (level != 0u)
+            InterlockedOr(gsHasCoarsePatches, 1u);
+    }
+    gsPatchEnd[tid] = count;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Avoid a group scan for the common one-patch-per-triangle case. Large
+    // triangles distribute their variable number of candidates over all lanes.
+    bool scan = gsHasCoarsePatches != 0u;
+    if (scan)
+    {
+        [unroll]
+        for (uint step = 1u; step < GRRP_MAX_CLUSTER_TRIANGLES; step <<= 1u)
+        {
+            uint add = tid >= step ? gsPatchEnd[max((int)tid - (int)step, 0)] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            gsPatchEnd[tid] += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    uint candidates = scan ? gsPatchEnd[GRRP_MAX_CLUSTER_TRIANGLES - 1u] : triangleCount;
+    float3 rowLengths = float3(length(instance.objectToWorld0.xyz),
+        length(instance.objectToWorld1.xyz), length(instance.objectToWorld2.xyz));
+    // A local displacement ball maps to these axis radii, even with shear.
+    // Add raster shadow bias and a float roundoff margin to the bounds.
+    float3 displacement = rowLengths * instance.assemblyParams.w + abs(_RasterParams.y) + 1e-4;
+    if (tid == 0u && candidates != 0u)
+    {
+        uint unused;
+        _GRRPTessDrawArgs.InterlockedAdd(kCandidateOffset, candidates, unused);
+    }
+    for (uint batch = 0u; batch < candidates; batch += GRRP_MAX_CLUSTER_TRIANGLES)
+    {
+        if (tid == 0u)
+            gsKeep = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint item = batch + tid;
+        uint descriptor = 0u, offset = 0u;
+        bool keep = false;
+        if (item < candidates)
+        {
+            uint sourceTri = tid, localPatch = 0u;
+            if (scan)
+            {
+                uint lo = 0u, hi = triangleCount;
+                while (lo < hi)
+                {
+                    uint mid = (lo + hi) >> 1u;
+                    if (item < gsPatchEnd[mid])
+                        hi = mid;
+                    else
+                        lo = mid + 1u;
+                }
+                sourceTri = lo;
+                localPatch = item - (lo == 0u ? 0u : gsPatchEnd[max(lo, 1u) - 1u]);
+            }
+            uint3 levels = gsTriangleLevels[sourceTri];
+            keep = KeepTessPatch(sourceTri, localPatch, levels, displacement);
+            if (keep)
+            {
+                descriptor = GRRPTessPackPatch(sourceTri, localPatch, levels);
+                InterlockedAdd(gsKeep, 1u, offset);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (tid == 0u && gsKeep != 0u)
+            _GRRPTessDrawArgs.InterlockedAdd(4u, gsKeep, gsOutputBase);
+        GroupMemoryBarrierWithGroupSync();
+        if (keep)
+            _GRRPTessPatches[gsOutputBase + offset] = uint2(visible, descriptor);
+        GroupMemoryBarrierWithGroupSync();
+    }
+}

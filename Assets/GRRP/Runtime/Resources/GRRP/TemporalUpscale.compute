@@ -1,0 +1,215 @@
+#pragma kernel Upscale
+#pragma kernel Sharpen
+#pragma kernel Downsample
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+
+Texture2D<float4> _Source;
+Texture2D<float4> _History;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float> _GRRPDepth;
+RWTexture2D<float4> _Output;
+RWTexture2D<float4> _HistoryOut;
+
+float4 _InputSize;
+float4 _UpscaleOutputSize;
+float4 _UpscaleJitter;
+float4 _UpscaleParams;
+float4 _UpscaleParams2;
+
+float3 ToYCoCg(float3 c)
+{
+    return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25)));
+}
+
+float3 FromYCoCg(float3 c)
+{
+    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+float3 Compress(float3 c) { return c / (1.0 + Max3(c.r, c.g, c.b)); }
+float3 Decompress(float3 c) { return c / max(1.0 - Max3(c.r, c.g, c.b), 1e-4); }
+
+float4 SampleHistory(float2 uv)
+{
+    float2 size = _UpscaleOutputSize.xy;
+    float2 position = uv * size;
+    float2 center = floor(position - 0.5) + 0.5;
+    float2 f = position - center;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 tc0 = (center - 1.0) / size;
+    float2 tc3 = (center + 2.0) / size;
+    float2 tc12 = (center + w2 / w12) / size;
+    float3 color = 0.0;
+    color += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc0.y), 0).rgb * (w12.x * w0.y);
+    color += _History.SampleLevel(sampler_LinearClamp, float2(tc0.x, tc12.y), 0).rgb * (w0.x * w12.y);
+    color += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc12.y), 0).rgb * (w12.x * w12.y);
+    color += _History.SampleLevel(sampler_LinearClamp, float2(tc3.x, tc12.y), 0).rgb * (w3.x * w12.y);
+    color += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc3.y), 0).rgb * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    float accumulated = _History.SampleLevel(sampler_PointClamp, uv, 0).a;
+    return float4(max(color / weight, 0.0), accumulated);
+}
+
+// _UpscaleParams: x history valid, y max accumulated samples when static, z max accumulated samples under motion, w history clamp (sigma)
+// _UpscaleParams2: x sharpness
+[numthreads(8, 8, 1)]
+void Upscale(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_UpscaleOutputSize.xy))
+        return;
+
+    float2 uv = (float2(id) + 0.5) * _UpscaleOutputSize.zw;
+    float2 inputPosition = uv * _InputSize.xy;
+    float2 jitter = _UpscaleJitter.xy;
+    float2 outputPerInput = _UpscaleOutputSize.xy * _InputSize.zw;
+    int2 maxCoord = int2(_InputSize.xy) - 1;
+    int2 base = int2(floor(inputPosition + jitter));
+
+    float3 colorSum = 0.0;
+    float weightSum = 0.0;
+    float3 m1 = 0.0;
+    float3 m2 = 0.0;
+    float closestDepth = 0.0;
+    int2 closestCoord = clamp(base, 0, maxCoord);
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 coord = clamp(base + int2(x, y), 0, maxCoord);
+            float3 c = ToYCoCg(Compress(_Source.Load(int3(coord, 0)).rgb));
+            m1 += c;
+            m2 += c * c;
+            float2 samplePosition = float2(base + int2(x, y)) + 0.5 - jitter;
+            float2 offset = (samplePosition - inputPosition) * outputPerInput;
+            float w = exp(-2.29 * dot(offset, offset));
+            colorSum += c * w;
+            weightSum += w;
+            float d = _GRRPDepth.Load(int3(coord, 0));
+            if (d > closestDepth)
+            {
+                closestDepth = d;
+                closestCoord = coord;
+            }
+        }
+    }
+    float3 current = colorSum / max(weightSum, 1e-5);
+    float confidence = saturate(weightSum);
+
+    float2 velocity = _GRRPVelocity.Load(int3(closestCoord, 0));
+    float2 historyUV = uv - velocity;
+    bool valid = _UpscaleParams.x > 0.5 && all(historyUV > 0.0) && all(historyUV < 1.0);
+
+    float speed = length(velocity * _UpscaleOutputSize.xy);
+    float maxSamples = lerp(_UpscaleParams.y, _UpscaleParams.z, saturate(speed / 16.0));
+    float3 result = current;
+    float accumulated = confidence;
+
+    if (valid)
+    {
+        float3 mean = m1 / 9.0;
+        float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
+        float3 extent = max(sigma * _UpscaleParams.w, 1e-4);
+
+        float4 history = SampleHistory(historyUV);
+        float3 historyColor = ToYCoCg(Compress(history.rgb));
+        float3 offset = historyColor - mean;
+        float clip = Max3(abs(offset.x / extent.x), abs(offset.y / extent.y), abs(offset.z / extent.z));
+        float previous = history.a;
+        if (clip > 1.0)
+        {
+            historyColor = mean + offset / clip;
+            previous *= saturate(2.0 - clip);
+        }
+
+        accumulated = min(previous + confidence, maxSamples);
+        float blend = confidence / max(accumulated, 1e-4);
+        float historyLuma = historyColor.x;
+        float currentLuma = current.x;
+        float historyWeight = (1.0 - blend) / (1.0 + historyLuma);
+        float currentWeight = blend / (1.0 + currentLuma);
+        result = (historyColor * historyWeight + current * currentWeight) / max(historyWeight + currentWeight, 1e-5);
+    }
+
+    float3 color = Decompress(FromYCoCg(result));
+    _HistoryOut[id] = float4(color, accumulated);
+    _Output[id] = float4(color, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void Sharpen(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_UpscaleOutputSize.xy))
+        return;
+
+    int2 maxCoord = int2(_UpscaleOutputSize.xy) - 1;
+    int2 p = int2(id);
+    float3 c = Compress(_Source.Load(int3(p, 0)).rgb);
+    float3 n = Compress(_Source.Load(int3(clamp(p + int2(0, -1), 0, maxCoord), 0)).rgb);
+    float3 s = Compress(_Source.Load(int3(clamp(p + int2(0, 1), 0, maxCoord), 0)).rgb);
+    float3 w = Compress(_Source.Load(int3(clamp(p + int2(-1, 0), 0, maxCoord), 0)).rgb);
+    float3 e = Compress(_Source.Load(int3(clamp(p + int2(1, 0), 0, maxCoord), 0)).rgb);
+
+    float3 minimum = min(c, min(min(n, s), min(w, e)));
+    float3 maximum = max(c, max(max(n, s), max(w, e)));
+    float3 headroom = min(minimum, 1.0 - maximum) / max(maximum, 1e-4);
+    float amount = saturate(Min3(headroom.r, headroom.g, headroom.b));
+    float lobe = -sqrt(amount) * lerp(0.0, 0.2, _UpscaleParams2.x);
+    float3 sharpened = (c + lobe * (n + s + w + e)) / (1.0 + 4.0 * lobe);
+    _Output[id] = float4(Decompress(saturate(sharpened)), 1.0);
+}
+
+float MitchellWeight(float x)
+{
+    x = abs(x);
+    if (x >= 2.0)
+        return 0.0;
+    float x2 = x * x;
+    float x3 = x2 * x;
+    if (x < 1.0)
+        return (7.0 * x3 - 12.0 * x2 + (16.0 / 3.0)) * (1.0 / 6.0);
+    return ((-7.0 / 3.0) * x3 + 12.0 * x2 - 20.0 * x + (32.0 / 3.0)) * (1.0 / 6.0);
+}
+
+// High-quality tone-compressed Mitchell-Netravali (B=1/3, C=1/3) HDR downsample for supersampled output scaling.
+[numthreads(8, 8, 1)]
+void Downsample(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_UpscaleOutputSize.xy))
+        return;
+
+    float2 ratio = _InputSize.xy * _UpscaleOutputSize.zw;
+    float2 invScale = 1.0 / max(ratio, 1.0);
+    float2 srcPos = (float2(id) + 0.5) * ratio;
+    int2 baseCoord = int2(floor(srcPos - 0.5));
+    int2 maxCoord = max(int2(_InputSize.xy) - 1, 0);
+
+    float3 colorSum = 0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int y = -1; y <= 2; y++)
+    {
+        float dy = ((float)(baseCoord.y + y) + 0.5 - srcPos.y) * invScale.y;
+        float wy = MitchellWeight(dy);
+        [unroll]
+        for (int x = -1; x <= 2; x++)
+        {
+            float dx = ((float)(baseCoord.x + x) + 0.5 - srcPos.x) * invScale.x;
+            float w = MitchellWeight(dx) * wy;
+            int2 coord = clamp(baseCoord + int2(x, y), 0, maxCoord);
+            float3 s = _Source.Load(int3(coord, 0)).rgb;
+            s = all(isfinite(s)) ? max(s, 0.0) : 0.0;
+            colorSum += Compress(s) * w;
+            weightSum += w;
+        }
+    }
+
+    float3 compressed = saturate(colorSum / max(weightSum, 1e-5));
+    _Output[id] = float4(Decompress(min(compressed, 0.9999)), 1.0);
+}

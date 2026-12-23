@@ -1,0 +1,198 @@
+#pragma kernel ClearCounts
+#pragma kernel CountTiles
+#pragma kernel CountVoxelTiles GRRP_CAPTURE_VOXELS
+#pragma kernel PrefixSum
+#pragma kernel WriteTiles
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+
+#define TILE 8
+#define NO_MATERIAL 0xFFFFu
+#define SCAN_THREADS 1024
+#define SCAN_ITEMS 4
+
+StructuredBuffer<uint2> _GRRPVisible;
+StructuredBuffer<GRRPInstance> _GRRPInstances;
+StructuredBuffer<GRRPCluster> _GRRPClusters;
+StructuredBuffer<uint> _GRRPInstanceMaterials;
+StructuredBuffer<GRRPTerrain> _GRRPTerrains;
+Texture2D<uint> _GRRPVisibility;
+RWTexture2D<uint> _GRRPMaterialMapOut;
+RWTexture2D<uint> _GRRPInstanceMapOut;
+RWStructuredBuffer<uint> _GRRPTileCounts;
+RWStructuredBuffer<uint> _GRRPTileCursors;
+RWStructuredBuffer<uint2> _GRRPMaterialTilesOut;
+RWStructuredBuffer<uint> _GRRPTileListOut;
+RWByteAddressBuffer _GRRPResolveArgs;
+
+uint4 _ScreenTiles;
+uint _MaterialCount;
+uint _TileCapacity;
+uint _WriteInstanceMap;
+
+groupshared uint gsMaterials[TILE * TILE];
+groupshared uint gsScan[SCAN_THREADS];
+
+#if defined(GRRP_CAPTURE_VOXELS)
+RWTexture2D<uint> _GRRPVoxelOwnersOut;
+RWTexture2D<uint> _GRRPVoxelTilesOut;
+groupshared uint gsVoxels[TILE * TILE];
+#endif
+
+uint MaterialAt(uint2 pixel, out uint instance, out uint voxel)
+{
+    instance = GRRP_INVALID;
+    voxel = 0;
+    uint vis = _GRRPVisibility.Load(int3(pixel, 0));
+    if (vis == 0)
+        return NO_MATERIAL;
+    uint2 entry = _GRRPVisible[GRRPVisibilityIndex(vis)];
+    uint list = GRRPEntryList(entry);
+    uint index = GRRPEntryInstance(entry);
+    if (list == GRRP_LIST_TERRAIN)
+    {
+        instance = 0x80000000u | index;
+        return _GRRPTerrains[index].materialIndex;
+    }
+    GRRPInstance data = _GRRPInstances[index];
+    instance = GRRPOwnerInstance(data, index);
+    if (GRRPEntryImpostor(entry))
+        return _GRRPInstanceMaterials[data.materialOffset + GRRPVisibilityTriangle(vis)];
+    GRRPCluster cluster = _GRRPClusters[entry.y];
+    uint material = _GRRPInstanceMaterials[data.materialOffset + GRRPClusterSubmesh(cluster.counts)];
+#if defined(GRRP_CAPTURE_VOXELS)
+    if (list == GRRP_LIST_VOXEL)
+    {
+        // Keep the stable scene owner in the low bits and distinguish mesh/material changes.
+        uint signature = ((data.meshIndex * 16777619u) ^ (material * 131u)) & 511u;
+        voxel = (instance + 1u) | (signature << 23);
+    }
+#endif
+    return material;
+}
+
+bool IsFirstOccurrence(uint index, uint material)
+{
+    if (material == NO_MATERIAL || material >= _MaterialCount)
+        return false;
+    for (uint i = 0; i < index; i++)
+        if (gsMaterials[i] == material)
+            return false;
+    return true;
+}
+
+[numthreads(64, 1, 1)]
+void ClearCounts(uint id : SV_DispatchThreadID)
+{
+    if (id < _MaterialCount)
+    {
+        _GRRPTileCounts[id] = 0;
+        _GRRPTileCursors[id] = 0;
+    }
+}
+
+[numthreads(TILE, TILE, 1)]
+#if defined(GRRP_CAPTURE_VOXELS)
+void CountVoxelTiles(uint2 gid : SV_GroupID, uint2 tid : SV_GroupThreadID, uint index : SV_GroupIndex)
+#else
+void CountTiles(uint2 gid : SV_GroupID, uint2 tid : SV_GroupThreadID, uint index : SV_GroupIndex)
+#endif
+{
+    uint2 pixel = gid * TILE + tid;
+    uint material = NO_MATERIAL;
+    uint voxel = 0;
+    if (all(pixel < _ScreenTiles.zw))
+    {
+        uint instance;
+        material = MaterialAt(pixel, instance, voxel);
+#if defined(GRRP_CAPTURE_VOXELS)
+        _GRRPVoxelOwnersOut[pixel] = voxel;
+#endif
+        _GRRPMaterialMapOut[pixel] = material;
+        if (_WriteInstanceMap != 0)
+            _GRRPInstanceMapOut[pixel] = instance;
+    }
+    gsMaterials[index] = material;
+#if defined(GRRP_CAPTURE_VOXELS)
+    gsVoxels[index] = voxel;
+#endif
+    GroupMemoryBarrierWithGroupSync();
+#if defined(GRRP_CAPTURE_VOXELS)
+    if (index == 0)
+    {
+        uint occupied = 0;
+        [loop]
+        for (uint i = 0; i < TILE * TILE; i++)
+        {
+            if (gsVoxels[i] == 0)
+                continue;
+            occupied = 1;
+            break;
+        }
+        _GRRPVoxelTilesOut[gid] = occupied;
+    }
+#endif
+    if (IsFirstOccurrence(index, material))
+        InterlockedAdd(_GRRPTileCounts[material], 1);
+}
+
+[numthreads(SCAN_THREADS, 1, 1)]
+void PrefixSum(uint tid : SV_GroupThreadID)
+{
+    uint values[SCAN_ITEMS];
+    uint local = 0;
+    [unroll]
+    for (uint i = 0; i < SCAN_ITEMS; i++)
+    {
+        uint slot = tid * SCAN_ITEMS + i;
+        values[i] = slot < _MaterialCount ? _GRRPTileCounts[slot] : 0;
+        local += values[i];
+    }
+    gsScan[tid] = local;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint stride = 1; stride < SCAN_THREADS; stride <<= 1)
+    {
+        uint add = tid >= stride ? gsScan[tid - stride] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        gsScan[tid] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint offset = gsScan[tid] - local;
+    [unroll]
+    for (uint j = 0; j < SCAN_ITEMS; j++)
+    {
+        uint slot = tid * SCAN_ITEMS + j;
+        if (slot < _MaterialCount)
+        {
+            uint begin = min(offset, _TileCapacity);
+            uint count = min(values[j], _TileCapacity - begin);
+            _GRRPMaterialTilesOut[slot] = uint2(begin, count);
+            _GRRPResolveArgs.Store4(slot * 16, uint4(6, count, 0, 0));
+        }
+        offset += values[j];
+    }
+}
+
+[numthreads(TILE, TILE, 1)]
+void WriteTiles(uint2 gid : SV_GroupID, uint2 tid : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    uint2 pixel = gid * TILE + tid;
+    uint material = NO_MATERIAL;
+    if (all(pixel < _ScreenTiles.zw))
+    {
+        uint instance;
+        uint voxel;
+        material = MaterialAt(pixel, instance, voxel);
+    }
+    gsMaterials[index] = material;
+    GroupMemoryBarrierWithGroupSync();
+    if (!IsFirstOccurrence(index, material))
+        return;
+    uint2 range = _GRRPMaterialTilesOut[material];
+    uint cursor;
+    InterlockedAdd(_GRRPTileCursors[material], 1, cursor);
+    if (cursor < range.y)
+        _GRRPTileListOut[range.x + cursor] = gid.x | (gid.y << 16);
+}

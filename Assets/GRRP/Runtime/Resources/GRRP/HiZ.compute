@@ -1,0 +1,149 @@
+#pragma kernel CopyDepth
+#pragma kernel FoliageDownsample
+#pragma kernel Downsample
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/RasterLists.hlsl"
+
+// Farthest-depth HiZ with reversed Z. Mip 0 is the exact depth, so per-voxel occlusion tests stay
+// exact. Mip 1 is built by FoliageDownsample when foliage occlusion is enabled, the rest by Downsample.
+
+Texture2D<float> _SourceDepth;
+Texture2D<uint> _SourceVisibility;
+ByteAddressBuffer _GRRPRasterArgs;
+RWTexture2D<float> _SourceMip;
+RWTexture2D<float> _Destination;
+uint4 _Sizes;
+// x: raster passes whose voxel ranges are valid, y: voxel pixels of a 3x3 neighborhood needed to
+// treat it as solid foliage.
+uint2 _VoxelOcclusion;
+
+static const uint kGroupSize = 8;
+// Two source pixels per lane, a one-pixel halo on both sides, and an odd-size edge pixel.
+static const uint kTileSize = 2 * kGroupSize + 3;
+static const uint kVoxelBit = 0x80000000u;
+groupshared uint s_DepthTile[kTileSize * kTileSize];
+
+[numthreads(kGroupSize, kGroupSize, 1)]
+void CopyDepth(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= _Sizes.zw))
+        return;
+    _Destination[id] = _SourceDepth.Load(int3(id, 0));
+}
+
+bool IsVoxel(uint vis, uint2 ranges[2])
+{
+    if (vis == 0u)
+        return false;
+    uint index = (vis >> 7) - 1u;
+    bool voxel = false;
+    [unroll]
+    for (uint rasterPass = 0; rasterPass < 2; rasterPass++)
+        voxel = voxel || (rasterPass < _VoxelOcclusion.x && index - ranges[rasterPass].x < ranges[rasterPass].y);
+    return voxel;
+}
+
+void SortPair(inout uint a, inout uint b)
+{
+    uint lower = min(a, b);
+    b = max(a, b);
+    a = lower;
+}
+
+// Stochastic voxel coverage leaves holes. Fill them only when enough neighboring voxel pixels
+// agree. Use the farthest of the k nearest voxel depths and keep the center's exact depth.
+float FoliageDepth(uint2 p)
+{
+    uint d[9];
+    uint voxels = 0;
+    [unroll]
+    for (uint i = 0; i < 9; i++)
+    {
+        uint index = (p.y - 1 + i / 3) * kTileSize + p.x - 1 + i % 3;
+        uint value = s_DepthTile[index];
+        voxels += value >> 31;
+        d[i] = value >= kVoxelBit ? value & ~kVoxelBit : 0u;
+    }
+    uint center = s_DepthTile[p.y * kTileSize + p.x] & ~kVoxelBit;
+    uint samples = _VoxelOcclusion.y;
+    if (voxels < samples)
+        return asfloat(center);
+
+    // Nine-input sorting network. Positive IEEE depth bits have the same ordering as depth.
+    SortPair(d[0], d[3]); SortPair(d[1], d[7]); SortPair(d[2], d[5]); SortPair(d[4], d[8]);
+    SortPair(d[0], d[7]); SortPair(d[2], d[4]); SortPair(d[3], d[8]); SortPair(d[5], d[6]);
+    SortPair(d[0], d[2]); SortPair(d[1], d[3]); SortPair(d[4], d[5]); SortPair(d[7], d[8]);
+    SortPair(d[1], d[4]); SortPair(d[3], d[6]); SortPair(d[5], d[7]);
+    SortPair(d[0], d[1]); SortPair(d[2], d[4]); SortPair(d[3], d[5]); SortPair(d[6], d[8]);
+    SortPair(d[2], d[3]); SortPair(d[4], d[5]); SortPair(d[6], d[7]);
+    SortPair(d[1], d[2]); SortPair(d[3], d[4]); SortPair(d[5], d[6]);
+    return asfloat(max(center, d[9 - samples]));
+}
+
+uint2 SourceFootprint(uint2 id)
+{
+    uint extraX = (_Sizes.x & 1u) != 0u && id.x == _Sizes.z - 1u ? 1u : 0u;
+    uint extraY = (_Sizes.y & 1u) != 0u && id.y == _Sizes.w - 1u ? 1u : 0u;
+    return uint2(2u + extraX, 2u + extraY);
+}
+
+void ReduceExact(uint2 id, bool fromDepth)
+{
+    if (any(id >= _Sizes.zw))
+        return;
+    uint2 footprint = SourceFootprint(id);
+    float value = 1.0;
+    for (uint y = 0; y < footprint.y; y++)
+        for (uint x = 0; x < footprint.x; x++)
+        {
+            uint2 p = min(id * 2u + uint2(x, y), _Sizes.xy - 1u);
+            value = min(value, fromDepth ? _SourceDepth.Load(int3(p, 0)) : _SourceMip[p]);
+        }
+    _Destination[id] = value;
+}
+
+[numthreads(kGroupSize, kGroupSize, 1)]
+void FoliageDownsample(uint2 id : SV_DispatchThreadID, uint2 group : SV_GroupID,
+    uint2 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint2 ranges[2];
+    ranges[0] = _GRRPRasterArgs.Load2(GRRPRasterArgsOffset(0, GRRP_LIST_VOXEL));
+    ranges[1] = 0u;
+    if (_VoxelOcclusion.x > 1)
+        ranges[1] = _GRRPRasterArgs.Load2(GRRPRasterArgsOffset(1, GRRP_LIST_VOXEL));
+    if ((ranges[0].y | ranges[1].y) == 0u)
+    {
+        ReduceExact(id, true);
+        return;
+    }
+
+    int2 origin = int2(group * (2 * kGroupSize)) - 1;
+    for (uint i = lane; i < kTileSize * kTileSize; i += kGroupSize * kGroupSize)
+    {
+        int2 p = clamp(origin + int2(i % kTileSize, i / kTileSize), 0, int2(_Sizes.xy) - 1);
+        uint bits = asuint(_SourceDepth.Load(int3(p, 0))) & ~kVoxelBit;
+        if (IsVoxel(_SourceVisibility.Load(int3(p, 0)), ranges))
+            bits |= kVoxelBit;
+        s_DepthTile[i] = bits;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (any(id >= _Sizes.zw))
+        return;
+    uint2 limit = min(_Sizes.xy - group * (2u * kGroupSize), kTileSize - 2u);
+    uint2 footprint = SourceFootprint(id);
+    float value = 1.0;
+    for (uint y = 0; y < footprint.y; y++)
+        for (uint x = 0; x < footprint.x; x++)
+        {
+            uint2 p = min(local * 2u + 1u + uint2(x, y), limit);
+            value = min(value, FoliageDepth(p));
+        }
+    _Destination[id] = value;
+}
+
+[numthreads(kGroupSize, kGroupSize, 1)]
+void Downsample(uint2 id : SV_DispatchThreadID)
+{
+    ReduceExact(id, false);
+}

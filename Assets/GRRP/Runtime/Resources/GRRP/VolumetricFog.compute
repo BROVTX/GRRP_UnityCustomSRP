@@ -1,0 +1,51 @@
+#pragma kernel Integrate
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/VolumetricFog.hlsl"
+
+RWTexture2DArray<float4> _GRRPFogVolumeOut;
+float4 _GRRPFogGrid;
+
+[numthreads(8, 8, 1)]
+void Integrate(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= (uint2)_GRRPFogGrid.xy))
+        return;
+    float2 uv = (pixel + 0.5) * _GRRPFogGrid.zw;
+    float3 origin, direction;
+    GRRPFogRay(uv, origin, direction);
+    float3 ambient = GRRPFogAmbient();
+    float3 sun = GRRPFogSun(direction);
+    float4 accum = float4(0, 0, 0, 1);
+    float previous = 0.0;
+    float distance = _GRRPFogVolumeParams.y;
+    uint steps = (uint)_GRRPFogVolumeParams.x;
+    for (uint z = 0u; z < steps; z++)
+    {
+        float layer = (z + 1.0) / steps;
+        float end = distance * layer * layer;
+        float first = max(previous, _GRRPFogParams.z);
+        if (end > first)
+        {
+            float dt = end - first;
+            float middle = first + 0.5 * dt;
+            float optical = GRRPFogOpticalDepth(origin.y + direction.y * first, direction.y, dt);
+            float transmittance = exp(-optical);
+            float visibility = 1.0;
+            if (any(sun > 0.0))
+            {
+                float3 position = origin + direction * middle;
+                bool covered;
+                float shadow = GRRPMainLightShadow(position, 0.0, _GRRPMainLightDirection.xyz, covered, true);
+                // The analytic tail has the same phase and density. Fade only the finite
+                // shadow coverage at the end of the froxel range.
+                visibility = lerp(shadow, 1.0, smoothstep(0.8, 1.0, middle / distance));
+            }
+            accum.rgb += accum.a * (1.0 - transmittance) * (ambient + sun * visibility);
+            accum.a *= transmittance;
+        }
+        _GRRPFogVolumeOut[uint3(pixel, z)] = accum;
+        previous = end;
+    }
+}

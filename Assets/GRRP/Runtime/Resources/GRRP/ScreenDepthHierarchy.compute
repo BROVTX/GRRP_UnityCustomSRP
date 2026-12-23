@@ -1,0 +1,54 @@
+#pragma kernel FirstLevel
+#pragma kernel Reduce
+
+Texture2D<float> _GIScreenDepthSource;
+Texture2D<float2> _GIScreenDepthPrevious;
+RWTexture2D<float2> _GIScreenDepthDestination;
+uint4 _GIScreenDepthSizes;
+
+void IncludeDepth(inout float2 bounds, float2 sample)
+{
+    if (sample.y > 0.0)
+    {
+        bounds.x = min(bounds.x, sample.x);
+        bounds.y = max(bounds.y, sample.y);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void FirstLevel(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= _GIScreenDepthSizes.zw))
+        return;
+    uint2 start = id * 2u;
+    float2 bounds = float2(1.0, 0.0);
+    [unroll]
+    for (uint i = 0; i < 4; i++)
+    {
+        uint2 p = start + uint2(i & 1u, i >> 1u);
+        if (all(p < _GIScreenDepthSizes.xy))
+        {
+            float depth = _GIScreenDepthSource[p];
+            IncludeDepth(bounds, depth.xx);
+        }
+    }
+    _GIScreenDepthDestination[id] = bounds;
+}
+
+[numthreads(8, 8, 1)]
+void Reduce(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= _GIScreenDepthSizes.zw))
+        return;
+    uint2 first = id * 2u;
+    uint2 last = min(first + 2u, _GIScreenDepthSizes.xy);
+    last = uint2(id.x + 1u == _GIScreenDepthSizes.z ? _GIScreenDepthSizes.x : last.x,
+        id.y + 1u == _GIScreenDepthSizes.w ? _GIScreenDepthSizes.y : last.y);
+    float2 bounds = float2(1.0, 0.0);
+    [loop]
+    for (uint y = first.y; y < last.y; y++)
+        [loop]
+        for (uint x = first.x; x < last.x; x++)
+            IncludeDepth(bounds, _GIScreenDepthPrevious[uint2(x, y)]);
+    _GIScreenDepthDestination[id] = bounds;
+}

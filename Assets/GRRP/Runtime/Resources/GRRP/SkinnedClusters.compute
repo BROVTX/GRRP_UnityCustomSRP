@@ -1,0 +1,270 @@
+#pragma kernel UpdateSkinnedClusters
+#pragma kernel SkinRayTracingVertices
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+
+static const float kNormalEpsilon = 1e-8;
+static const float kOctL1Epsilon = 1e-20;
+static const float kOct22Scale = 2047.0;
+static const uint kOct22Mask = 2047u;
+static const uint kOct22Shift = 11u;
+static const float kOctSnorm16Scale = 32767.0;
+static const uint kU16Mask = 0xFFFFu;
+static const uint kU16Shift = 16u;
+static const uint kRtAttributeStrideBytes = 8u;
+static const uint kRtSkinGroupSize = 64u;
+
+struct GRRPSkinnedRestVertex
+{
+    float3 position;
+    uint color;
+    float3 normal;
+    uint packedUV;
+    uint4 boneIndices;
+    float4 boneWeights;
+};
+
+struct GRRPSkinnedClusterMeta
+{
+    uint dataOffset;
+    uint page;
+    uint vertexStart;
+    uint counts;
+    int2 uvBase;
+    uint colorBase;
+    uint uvExpAndColorFlags;
+};
+
+struct GRRPSkinMatrix
+{
+    float4 row0;
+    float4 row1;
+    float4 row2;
+};
+
+StructuredBuffer<GRRPSkinnedRestVertex> _GRRPSkinnedRestVertices;
+StructuredBuffer<GRRPSkinnedClusterMeta> _GRRPSkinnedClusterMetas;
+StructuredBuffer<uint2> _GRRPSkinnedClusterVerts;
+StructuredBuffer<GRRPSkinMatrix> _GRRPSkinMatrices;
+StructuredBuffer<uint> _GRRPPageTable;
+RWByteAddressBuffer _GRRPPagePool;
+RWStructuredBuffer<GRRPCluster> _GRRPClusters;
+
+// Outputs for automatic Native DXR 1.2 BLAS + shading-attribute refit.
+RWStructuredBuffer<float3> _GRRPRtSkinnedPositions;
+RWByteAddressBuffer _GRRPRtAttributesOut;
+
+uint _ClusterCount;
+uint _ClusterOffset;
+uint _PageTableOffset;
+uint _PageCount;
+uint _BoneOffset;
+uint _BoneCount;
+int _PositionExp;
+uint _WriteBothSlots;
+
+uint _RtVertexCount;
+uint _RtPosOffset;
+uint _RtAttrVertexOffset;
+
+groupshared float3 gsMin[GRRP_MAX_CLUSTER_VERTICES];
+groupshared float3 gsMax[GRRP_MAX_CLUSTER_VERTICES];
+
+void SkinVertex(GRRPSkinnedRestVertex rest, out float3 skinnedPos, out float3 skinnedNormal)
+{
+    if (_BoneCount > 0u)
+    {
+        float4 r0 = 0.0;
+        float4 r1 = 0.0;
+        float4 r2 = 0.0;
+        uint maxBone = _BoneCount - 1u;
+
+        if (rest.boneWeights.x > 0.0)
+        {
+            GRRPSkinMatrix m = _GRRPSkinMatrices[_BoneOffset + min(rest.boneIndices.x, maxBone)];
+            r0 += m.row0 * rest.boneWeights.x;
+            r1 += m.row1 * rest.boneWeights.x;
+            r2 += m.row2 * rest.boneWeights.x;
+        }
+        if (rest.boneWeights.y > 0.0)
+        {
+            GRRPSkinMatrix m = _GRRPSkinMatrices[_BoneOffset + min(rest.boneIndices.y, maxBone)];
+            r0 += m.row0 * rest.boneWeights.y;
+            r1 += m.row1 * rest.boneWeights.y;
+            r2 += m.row2 * rest.boneWeights.y;
+        }
+        if (rest.boneWeights.z > 0.0)
+        {
+            GRRPSkinMatrix m = _GRRPSkinMatrices[_BoneOffset + min(rest.boneIndices.z, maxBone)];
+            r0 += m.row0 * rest.boneWeights.z;
+            r1 += m.row1 * rest.boneWeights.z;
+            r2 += m.row2 * rest.boneWeights.z;
+        }
+        if (rest.boneWeights.w > 0.0)
+        {
+            GRRPSkinMatrix m = _GRRPSkinMatrices[_BoneOffset + min(rest.boneIndices.w, maxBone)];
+            r0 += m.row0 * rest.boneWeights.w;
+            r1 += m.row1 * rest.boneWeights.w;
+            r2 += m.row2 * rest.boneWeights.w;
+        }
+
+        skinnedPos = GRRPTransformPoint(r0, r1, r2, rest.position);
+        float3 n = GRRPTransformNormal(r0, r1, r2, rest.normal);
+        float nLen = length(n);
+        skinnedNormal = nLen > kNormalEpsilon ? n / nLen : float3(0.0, 1.0, 0.0);
+    }
+    else
+    {
+        skinnedPos = rest.position;
+        skinnedNormal = rest.normal;
+    }
+}
+
+uint EncodeOct22(float3 n)
+{
+    float l = abs(n.x) + abs(n.y) + abs(n.z);
+    float2 oct = l > kOctL1Epsilon ? n.xy / l : float2(0.0, 0.0);
+    if (n.z < 0.0)
+        oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+    uint qx = (uint)round(saturate(oct.x * 0.5 + 0.5) * kOct22Scale);
+    uint qy = (uint)round(saturate(oct.y * 0.5 + 0.5) * kOct22Scale);
+    return (qx & kOct22Mask) | ((qy & kOct22Mask) << kOct22Shift);
+}
+
+uint EncodeOctSnorm16(float3 n)
+{
+    float l = abs(n.x) + abs(n.y) + abs(n.z);
+    float2 oct = l > kOctL1Epsilon ? n.xy / l : float2(0.0, 0.0);
+    if (n.z < 0.0)
+        oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+    int qx = (int)round(clamp(oct.x, -1.0, 1.0) * kOctSnorm16Scale);
+    int qy = (int)round(clamp(oct.y, -1.0, 1.0) * kOctSnorm16Scale);
+    return ((uint)qx & kU16Mask) | (((uint)qy & kU16Mask) << kU16Shift);
+}
+
+[numthreads(GRRP_MAX_CLUSTER_VERTICES, 1, 1)]
+void UpdateSkinnedClusters(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint clusterIdx = gid.x;
+    if (clusterIdx >= _ClusterCount)
+        return;
+
+    GRRPSkinnedClusterMeta meta = _GRRPSkinnedClusterMetas[clusterIdx];
+    uint vertexCount = min(GRRPClusterVertexCount(meta.counts), GRRP_MAX_CLUSTER_VERTICES);
+    uint curSlot = _GRRPPageTable[_PageTableOffset + meta.page];
+    if (curSlot == GRRP_INVALID)
+        return;
+
+    float3 skinnedPos = 0.0;
+    float3 skinnedNormal = float3(0.0, 1.0, 0.0);
+    uint uvPacked = 0u;
+    uint vertColor = 0xFFFFFFFFu;
+    bool valid = gtid < vertexCount;
+
+    if (valid)
+    {
+        uint2 cv = _GRRPSkinnedClusterVerts[meta.vertexStart + gtid];
+        uvPacked = cv.y;
+        GRRPSkinnedRestVertex rest = _GRRPSkinnedRestVertices[cv.x];
+        vertColor = rest.color;
+        SkinVertex(rest, skinnedPos, skinnedNormal);
+    }
+
+    gsMin[gtid] = valid ? skinnedPos : float3(1e30, 1e30, 1e30);
+    gsMax[gtid] = valid ? skinnedPos : float3(-1e30, -1e30, -1e30);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint stride = GRRP_MAX_CLUSTER_VERTICES / 2u; stride > 0u; stride >>= 1u)
+    {
+        if (gtid < stride)
+        {
+            gsMin[gtid] = min(gsMin[gtid], gsMin[gtid + stride]);
+            gsMax[gtid] = max(gsMax[gtid], gsMax[gtid + stride]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float3 clusterMin = gsMin[0];
+    float3 clusterMax = gsMax[0];
+    float positionStep = exp2(float(_PositionExp));
+    float invStep = rcp(positionStep);
+    int3 qMin = int3(round(clusterMin * invStep));
+
+    bool hasColors = (meta.uvExpAndColorFlags & 0x100u) != 0u;
+    uint curAddr = curSlot * GRRP_PAGE_SIZE + meta.dataOffset;
+    uint prevSlot = _WriteBothSlots != 0u ? _GRRPPageTable[_PageTableOffset + _PageCount + meta.page] : GRRP_INVALID;
+    bool writePrev = _WriteBothSlots != 0u && prevSlot != GRRP_INVALID;
+    uint prevAddr = prevSlot * GRRP_PAGE_SIZE + meta.dataOffset;
+
+    if (gtid == 0u)
+    {
+        uint fieldBits = 16u | (16u << 5) | (16u << 10) | (13u << 15) | (13u << 20);
+        uint colorBitsLow = hasColors ? 0x8888u : 0u;
+        uint posExpBiased = (uint)(_PositionExp + 128) & 0xFFu;
+        uint uvExpBiased = meta.uvExpAndColorFlags & 0xFFu;
+        uint headerWord7 = colorBitsLow | (posExpBiased << 16) | (uvExpBiased << 24);
+
+        uint4 h0 = uint4(asuint(qMin.x), asuint(qMin.y), asuint(qMin.z), asuint(meta.uvBase.x));
+        uint4 h1 = uint4(asuint(meta.uvBase.y), meta.colorBase, fieldBits, headerWord7);
+        _GRRPPagePool.Store4(curAddr, h0);
+        _GRRPPagePool.Store4(curAddr + 16u, h1);
+        if (writePrev)
+        {
+            _GRRPPagePool.Store4(prevAddr, h0);
+            _GRRPPagePool.Store4(prevAddr + 16u, h1);
+        }
+
+        GRRPCluster c = _GRRPClusters[_ClusterOffset + clusterIdx];
+        c.center = 0.5 * (clusterMin + clusterMax);
+        c.radius = max(0.5 * length(clusterMax - clusterMin), 1e-4);
+        _GRRPClusters[_ClusterOffset + clusterIdx] = c;
+    }
+
+    if (valid)
+    {
+        int3 q = int3(round(skinnedPos * invStep)) - qMin;
+        uint3 qp = uint3(clamp(q, 0, 65535));
+        uint norm22 = EncodeOct22(skinnedNormal);
+        uint qu = uvPacked & 0x1FFFu;
+        uint qv = (uvPacked >> 13) & 0x1FFFu;
+
+        uint w0 = (qp.x & kU16Mask) | ((qp.y & kU16Mask) << kU16Shift);
+        uint w1 = (qp.z & kU16Mask) | ((norm22 & kU16Mask) << kU16Shift);
+        uint w2 = ((norm22 >> kU16Shift) & 0x3Fu) | (qu << 6) | (qv << 19);
+
+        uint vertBytes = hasColors ? 16u : 12u;
+        uint curVertAddr = curAddr + GRRP_CLUSTER_HEADER_SIZE + gtid * vertBytes;
+        if (hasColors)
+        {
+            uint4 v = uint4(w0, w1, w2, vertColor);
+            _GRRPPagePool.Store4(curVertAddr, v);
+            if (writePrev)
+                _GRRPPagePool.Store4(prevAddr + GRRP_CLUSTER_HEADER_SIZE + gtid * vertBytes, v);
+        }
+        else
+        {
+            uint3 v = uint3(w0, w1, w2);
+            _GRRPPagePool.Store3(curVertAddr, v);
+            if (writePrev)
+                _GRRPPagePool.Store3(prevAddr + GRRP_CLUSTER_HEADER_SIZE + gtid * vertBytes, v);
+        }
+    }
+}
+
+[numthreads(kRtSkinGroupSize, 1, 1)]
+void SkinRayTracingVertices(uint3 tid : SV_DispatchThreadID)
+{
+    uint vid = tid.x;
+    if (vid >= _RtVertexCount)
+        return;
+
+    GRRPSkinnedRestVertex rest = _GRRPSkinnedRestVertices[vid];
+    float3 skinnedPos;
+    float3 skinnedNormal;
+    SkinVertex(rest, skinnedPos, skinnedNormal);
+
+    _GRRPRtSkinnedPositions[_RtPosOffset + vid] = skinnedPos;
+    uint attrByteOffset = (_RtAttrVertexOffset + vid) * kRtAttributeStrideBytes;
+    _GRRPRtAttributesOut.Store2(attrByteOffset, uint2(EncodeOctSnorm16(skinnedNormal), rest.packedUV));
+}

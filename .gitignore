@@ -1,0 +1,86 @@
+# ---------------------------------------------------------------------------
+# GRRP - Unity custom SRP (public repo)
+# Only the managed Unity package, prebuilt GRRPNative.dll and docs are tracked.
+# Everything below is kept local: native C++/HLSL sources, build caches,
+# non-redistributable third-party binaries and demo content.
+# ---------------------------------------------------------------------------
+
+# --- Unity / build caches ---
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Bb]uilds/
+/[Bb]uild/
+/[Mm]emoryCaptures/
+/[Pp]rofilerCaptures/
+/[Rr]ecordings/
+/[Aa]ssets/AssetStoreTools*
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+.vs/
+.idea/
+.vscode/
+.vsconfig
+.workbuddy-ai/
+sysinfo.txt
+crashlytics-build.properties
+*.apk
+*.aab
+*.unitypackage
+*.app
+*.log
+*.stackdump
+
+# --- Native (C++) sources, HLSL kernels, build scripts, SDK staging ---
+# GRRPNative.dll is shipped prebuilt; its source tree stays private.
+/Assets/GRRP/Native~/
+
+# --- Non-redistributable third-party runtime binaries ---
+# Run DownloadSDKs.bat to fetch them into Assets/GRRP/Plugins/x86_64.
+/Assets/GRRP/Plugins/x86_64/nvngx_*.dll
+/Assets/GRRP/Plugins/x86_64/sl.*.dll
+/Assets/GRRP/Plugins/x86_64/amd_fidelityfx_*.dll
+
+# --- Demo content / heavy assets (not part of the package) ---
+/Assets/Models/
+/Assets/Materials/
+/Assets/NatureManufacture Assets/
+/Assets/Mini First Person Controller/
+/Assets/GRRPGenerated/
+/Assets/GRRPTest/
+/Assets/GRRPValidation/
+/Assets/Resources/
+/Assets/StreamingAssets/
+/Assets/New Scene.unity*
+/Assets/New Terrain*.asset*
+/Assets/Cube.prefab*
+/Assets/Scenes/*
+!/Assets/Scenes/Blank.unity
+!/Assets/Scenes/Blank.unity.meta
+/Assets/.vscode/
+/Assets/*.rar
+/Assets/*.zip
+*.rar
+*.zip
+
+# --- Stray metas / prefabs left in the project root ---
+/*.meta
+/Assets/*.meta
+/Assets/*.prefab*

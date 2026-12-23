@@ -1,0 +1,189 @@
+#pragma kernel Composite
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Bloom.hlsl"
+
+Texture2D<float4> _Source;
+Texture2D<float4> _GRRPBloom;
+Texture2D<uint> _GRRPInstanceMap;
+StructuredBuffer<float> _GRRPExposure;
+StructuredBuffer<uint> _GRRPSelection;
+RWTexture2D<float4> _Output;
+
+uint _GRRPSelectionCount;
+float4 _GRRPOutlineColor;
+float4 _OutputSize;
+float4 _BloomParams;
+float4 _TonemapParams;
+float4 _GradingParams;
+float4 _WhiteBalance;
+float4 _VignetteParams;
+float4 _VignetteColor;
+float4 _GrainParams;
+float4 _ChromaticParams;
+float4 _FinalParams;
+
+float3 GRRPAgX(float3 color, float punch)
+{
+    const float3x3 inputMatrix = float3x3(
+        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772, 0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const float3x3 outputMatrix = float3x3(
+        1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+
+    color = mul(max(color, 1e-10), inputMatrix);
+    color = clamp(log2(color), minEv, maxEv);
+    color = (color - minEv) / (maxEv - minEv);
+    float3 x2 = color * color;
+    float3 x4 = x2 * x2;
+    color = 15.5 * x4 * x2 - 40.14 * x4 * color + 31.96 * x4 - 6.868 * x2 * color + 0.4298 * x2 + 0.1191 * color - 0.00232;
+
+    color = pow(max(color, 0.0), 1.0 + 0.35 * punch);
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    color = luma + (1.0 + 0.4 * punch) * (color - luma);
+
+    color = mul(color, outputMatrix);
+    return pow(max(color, 0.0), 2.2);
+}
+
+float3 GRRPACESFitted(float3 color)
+{
+    const float3x3 inputMatrix = float3x3(0.59719, 0.35458, 0.04823, 0.07600, 0.90834, 0.01566, 0.02840, 0.13383, 0.83777);
+    const float3x3 outputMatrix = float3x3(1.60475, -0.53108, -0.07367, -0.10208, 1.10813, -0.00605, -0.00327, -0.07276, 1.07602);
+    color = mul(inputMatrix, color);
+    float3 a = color * (color + 0.0245786) - 0.000090537;
+    float3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
+    color = a / b;
+    return saturate(mul(outputMatrix, color));
+}
+
+float3 GRRPNeutral(float3 color)
+{
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color -= offset;
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression)
+        return color;
+    float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return lerp(color, newPeak, g);
+}
+
+float3 WhiteBalance(float3 color)
+{
+    const float3x3 toLMS = float3x3(3.90405e-1, 5.49941e-1, 8.92632e-3, 7.08416e-2, 9.63172e-1, 1.35775e-3, 2.31082e-2, 1.28021e-1, 9.36245e-1);
+    const float3x3 fromLMS = float3x3(2.85847e+0, -1.62879e+0, -2.48910e-2, -2.10182e-1, 1.15820e+0, 3.24281e-4, -4.18120e-2, -1.18169e-1, 1.06867e+0);
+    return mul(fromLMS, mul(toLMS, color) * _WhiteBalance.xyz);
+}
+
+float3 Grade(float3 color)
+{
+    color = WhiteBalance(color) * _GradingParams.w;
+    const float midGrey = 0.18;
+    float3 logColor = log2(max(color, 1e-6) / midGrey);
+    color = midGrey * exp2(logColor * _GradingParams.x);
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float peak = Max3(color.r, color.g, color.b);
+    float spread = peak - Min3(color.r, color.g, color.b);
+    float vibrance = _GradingParams.z * (1.0 - saturate(spread / max(peak, 1e-4)));
+    color = luma + (color - luma) * max(_GradingParams.y + vibrance, 0.0);
+    return max(color, 0.0);
+}
+
+float GRRPHash(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float3 SampleScene(float2 uv)
+{
+    float2 offset = (uv - 0.5) * _ChromaticParams.x * 0.02;
+    float r = _Source.SampleLevel(sampler_LinearClamp, uv - offset, 0).r;
+    float g = _Source.SampleLevel(sampler_LinearClamp, uv, 0).g;
+    float b = _Source.SampleLevel(sampler_LinearClamp, uv + offset, 0).b;
+    return float3(r, g, b);
+}
+
+bool IsSelected(uint instance)
+{
+    for (uint i = 0; i < _GRRPSelectionCount; i++)
+        if (_GRRPSelection[i] == instance)
+            return true;
+    return false;
+}
+
+[numthreads(8, 8, 1)]
+void Composite(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_OutputSize.xy))
+        return;
+
+    float2 uv = (float2(id) + 0.5) * _OutputSize.zw;
+    if (_FinalParams.z > 0.5)
+    {
+        float3 raw = saturate(_Source.SampleLevel(sampler_LinearClamp, uv, 0).rgb);
+        _Output[id] = float4(_FinalParams.y > 0.5 ? raw : SRGBToLinear(raw), 1.0);
+        return;
+    }
+    float exposure = _GRRPExposure[0];
+    float3 color = SampleScene(uv) * exposure;
+    float3 bloom = _GRRPBloom.SampleLevel(sampler_LinearClamp, uv, 0).rgb * _BloomParams.yzw;
+    // Redistribute only the brightness admitted to bloom. Unfiltered pixels keep their color.
+    color += _BloomParams.x * (bloom - GRRPExtractBloom(color, _BloomThreshold));
+    color = Grade(color);
+
+    uint mode = (uint)_TonemapParams.x;
+    if (mode == 0)
+        color = GRRPAgX(color, _TonemapParams.y);
+    else if (mode == 1)
+        color = GRRPACESFitted(color);
+    else if (mode == 2)
+        color = GRRPNeutral(color);
+
+    float2 centered = uv - 0.5;
+    centered.x *= _VignetteParams.z;
+    float vignette = pow(saturate(1.0 - dot(centered, centered) * _VignetteParams.x * 2.0), _VignetteParams.y * 5.0);
+    color = lerp(_VignetteColor.rgb, color, vignette);
+
+    float2 pixel = float2(id);
+    if (_GrainParams.x > 0.0)
+    {
+        float noise = GRRPHash(pixel + _GRRPFrameParams.x * float2(17.13, 31.71)) - 0.5;
+        float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+        float response = lerp(1.0, saturate(1.0 - luma), _GrainParams.y);
+        color = max(color + noise * _GrainParams.x * 0.1 * response, 0.0);
+    }
+
+    if (_GRRPSelectionCount > 0)
+    {
+        int2 coord = int2(uv * _GRRPScreenSize.xy);
+        int2 limit = int2(_GRRPScreenSize.xy) - 1;
+        bool selected = IsSelected(_GRRPInstanceMap.Load(int3(coord, 0)));
+        bool edge = false;
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            int2 o = int2(k == 0 ? 2 : k == 1 ? -2 : 0, k == 2 ? 2 : k == 3 ? -2 : 0);
+            edge = edge || (IsSelected(_GRRPInstanceMap.Load(int3(clamp(coord + o, 0, limit), 0))) != selected);
+        }
+        if (edge)
+            color = lerp(color, _GRRPOutlineColor.rgb, _GRRPOutlineColor.a);
+    }
+
+    float encoded = _FinalParams.y;
+    color = LinearToSRGB(saturate(color));
+    color += (GRRPHash(pixel * 1.37 + 0.71) - 0.5) / 255.0;
+    _Output[id] = float4(encoded > 0.5 ? color : SRGBToLinear(saturate(color)), 1.0);
+}

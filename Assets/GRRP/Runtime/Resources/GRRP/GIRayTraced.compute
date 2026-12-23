@@ -1,0 +1,61 @@
+#pragma kernel TraceScreenProbes
+#pragma kernel TraceRadianceCache
+#pragma kernel TraceDirect
+#pragma kernel DebugBVH GRRP_BVH_DEBUG
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#if defined(GRRP_BVH_DEBUG)
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/RayTracing.hlsl"
+
+RWTexture2D<float4> _GRRPBVHDebugOutput;
+float4 _GRRPBVHDebugParams; // camera far plane, show normals
+
+[numthreads(8, 8, 1)]
+void DebugBVH(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+
+    float2 uv = (id + 0.5) * _GRRPScreenSize.zw;
+    float3 start = GRRPReconstructCameraRelativePosition(uv, UNITY_NEAR_CLIP_VALUE);
+    float3 middle = GRRPReconstructCameraRelativePosition(uv, 0.5);
+    float3 direction = normalize(middle - start);
+    float3 forward = -UNITY_MATRIX_V[2].xyz;
+    float remainingDepth = _GRRPBVHDebugParams.x - dot(start, forward);
+    float rayLength = remainingDepth / max(1e-4, dot(direction, forward));
+
+    GRRPRtHit hit;
+    float3 color = 0.0;
+    bool normals = _GRRPBVHDebugParams.y > 0.0;
+    if (GRRPRtTraceClosest(_GRRPCameraOrigin + start, direction, 0.0, rayLength, GRRP_RT_MASK_GI, hit))
+        color = saturate(GRRPRtDebugColor(hit, normals));
+    // The debug branch of Composite expects display-encoded colors.
+    _GRRPBVHDebugOutput[id] = float4(normals ? color : LinearToSRGB(color), 1.0);
+}
+
+#else
+
+#define GRRP_GI_HARDWARE
+#include "Assets/GRRP/ShaderLibrary/GITrace.hlsl"
+
+[numthreads(64, 1, 1)]
+void TraceScreenProbes(uint id : SV_DispatchThreadID)
+{
+    GITraceScreenProbesCompacted(id);
+}
+
+[numthreads(64, 1, 1)]
+void TraceRadianceCache(uint3 groupId : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    GITraceRadianceCache(groupId.x, gtid.x);
+}
+
+[numthreads(8, 8, 1)]
+void TraceDirect(uint2 id : SV_DispatchThreadID)
+{
+    GITraceDirect(id);
+}
+
+#endif

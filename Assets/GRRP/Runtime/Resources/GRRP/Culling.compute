@@ -1,0 +1,763 @@
+#pragma kernel ClearCounters
+#pragma kernel ClearRequestBits
+#pragma kernel CullChunks
+#pragma kernel PrepareChunks
+#pragma kernel CullInstances
+#pragma kernel AdvanceNodes
+#pragma kernel CullNodes
+#pragma kernel PrepareGroups
+#pragma kernel CullClusters
+#pragma kernel PreparePostPass
+#pragma kernel CullPostClusters
+#pragma kernel BuildRasterArgs
+#pragma kernel PrepareAssemblies
+#pragma kernel ExpandAssemblies
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/VirtualShadowCommon.hlsl"
+
+#define C_POST_INSTANCES 0
+#define C_NODE_START 1
+#define C_NODE_END 2
+#define C_NODE_WRITE 3
+#define C_GROUPS 4
+#define C_POST_CLUSTERS 5
+#define C_ASSEMBLIES 6
+#define C_CHUNKS 7
+
+#define A_NODES 0
+#define A_GROUPS 12
+#define A_POST_INSTANCES 24
+#define A_POST_CLUSTERS 36
+#define A_ASSEMBLIES 48
+#define A_CHUNKS 60
+
+#define VOXEL_ENTRY 0x80000000u
+#define INSTANCES_PER_CHUNK 64
+#define GROUPS_PER_ROW 65535u
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/ViewData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/HiZOcclusion.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/RasterLists.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/TessellationData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/ImpostorData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/SoftwareRasterSelection.hlsl"
+
+StructuredBuffer<GRRPInstance> _GRRPInstances;
+StructuredBuffer<GRRPMeshData> _GRRPMeshes;
+StructuredBuffer<GRRPNode> _GRRPNodes;
+StructuredBuffer<GRRPGroup> _GRRPGroups;
+StructuredBuffer<GRRPCluster> _GRRPClusters;
+StructuredBuffer<GRRPVoxelLevel> _GRRPVoxelLevels;
+StructuredBuffer<uint> _GRRPPageTable;
+ByteAddressBuffer _GRRPPagePool;
+StructuredBuffer<GRRPMaterialSlot> _GRRPMaterials;
+StructuredBuffer<uint> _GRRPInstanceMaterials;
+Texture2D<float> _GRRPHiZ;
+StructuredBuffer<uint> _GRRPVsmPageMask;
+StructuredBuffer<GRRPVsmView> _GRRPVsmViews;
+
+RWByteAddressBuffer _GRRPCounters;
+RWByteAddressBuffer _GRRPDispatchArgs;
+RWByteAddressBuffer _GRRPRasterArgs;
+RWStructuredBuffer<uint2> _GRRPNodeQueue;
+RWStructuredBuffer<uint2> _GRRPGroupList;
+RWStructuredBuffer<uint> _GRRPPostInstances;
+// Bounding sphere of each chunk of INSTANCES_PER_CHUNK consecutive instances; w < 0 for chunks
+// without enabled instances. Pass 0 culls the chunks first and only visits instances of visible ones.
+StructuredBuffer<float4> _GRRPInstanceChunks;
+RWStructuredBuffer<uint> _GRRPVisibleChunks;
+StructuredBuffer<uint> _GRRPVisibleChunksRead;
+uint _ChunkCount;
+RWStructuredBuffer<uint2> _GRRPPostClusters;
+RWStructuredBuffer<uint2> _GRRPVisibleOut;
+RWStructuredBuffer<uint> _GRRPVisiblePagesOut;
+RWStructuredBuffer<uint> _GRRPFeedback;
+RWStructuredBuffer<uint> _GRRPPageUsage;
+uint _RequestBitsOffset;
+StructuredBuffer<GRRPAssemblyType> _GRRPAssemblyTypes;
+StructuredBuffer<GRRPAssemblyPlacement> _GRRPAssemblyPlacements;
+StructuredBuffer<GRRPAssemblyPart> _GRRPAssemblyParts;
+RWStructuredBuffer<GRRPInstance> _GRRPInstancesOut;
+RWStructuredBuffer<uint4> _GRRPAssemblyWork;
+uint _TransientCounterAddress;
+uint _TransientBase;
+uint _TransientCapacity;
+uint _AssemblyWorkCapacity;
+
+uint _InstanceCount;
+uint _NodeCapacity;
+uint _GroupCapacity;
+uint _PostInstanceCapacity;
+uint _PostClusterCapacity;
+uint _ListCapacity;
+uint _FeedbackCapacity;
+uint _RequestWords;
+uint _RasterPass;
+uint _PageSlotCount;
+float _SoftwareTrianglePixels;
+uint _GRRPTessListMask;
+uint _GRRPTessVisibleBase;
+uint _GRRPTessShadowPartition;
+#define GRRP_SHADOW_TESSELLATION_CASTERS 1u
+#define GRRP_SHADOW_OTHER_CASTERS 2u
+float _ImpostorPixels;
+float _FoliageTriangleErrorScale;
+
+bool IsOrtho() { return (_ViewFlags & GRRP_VIEW_ORTHO) != 0; }
+bool UseHiZ() { return (_ViewFlags & GRRP_VIEW_HIZ) != 0 && _HiZParams.x > 0.0; }
+bool IsShadowView() { return (_ViewFlags & GRRP_VIEW_SHADOW) != 0; }
+bool IsVirtualView() { return (_ViewFlags & GRRP_VIEW_VIRTUAL) != 0; }
+uint ViewCount() { return IsVirtualView() ? (uint)_VsmView.x : 1u; }
+
+static float4x4 gViewProj;
+static float4 gPlanes[6];
+static float4 gLodParams;
+static uint gLevel;
+static float gTexelsPerUnit;
+static float gShadowNormalBias;
+
+void SelectView(uint level)
+{
+    gLevel = level;
+    if (IsVirtualView())
+    {
+        GRRPVsmView view = _GRRPVsmViews[level];
+        gViewProj = view.viewProj;
+        [unroll]
+        for (uint i = 0; i < 6; i++)
+            gPlanes[i] = view.planes[i];
+        gLodParams = view.lodParams;
+        gTexelsPerUnit = view.cull.x;
+        gShadowNormalBias = abs(view.cull.y);
+    }
+    else
+    {
+        gViewProj = _ViewProj;
+        [unroll]
+        for (uint i = 0; i < 6; i++)
+            gPlanes[i] = _Planes[i];
+        gLodParams = _LodParams;
+        gTexelsPerUnit = 0.0;
+        gShadowNormalBias = 0.0;
+    }
+}
+
+uint PackItem(uint index) { return index | (gLevel << GRRP_VSM_LEVEL_SHIFT); }
+uint ItemIndex(uint packed) { return packed & GRRP_VSM_INDEX_MASK; }
+uint ItemLevel(uint packed) { return (packed >> GRRP_VSM_LEVEL_SHIFT) & 0xFu; }
+
+uint LoadCounter(uint index) { return _GRRPCounters.Load(index * 4); }
+void StoreCounter(uint index, uint value) { _GRRPCounters.Store(index * 4, value); }
+uint AddCounter(uint index, uint value)
+{
+    uint previous;
+    _GRRPCounters.InterlockedAdd(index * 4, value, previous);
+    return previous;
+}
+
+bool NeedsTessellation(GRRPInstance instance)
+{
+    if (_GRRPTessListMask == 0u || instance.assemblyParams.w <= 0.0)
+        return false;
+    float3 center = instance.boundsCenter - _GRRPTessLodOrigin.xyz;
+    float4 clipW = _GRRPTessLodViewProj[3];
+    float wMin = dot(clipW, float4(center, 1.0)) - instance.boundsRadius * length(clipW.xyz);
+    float worldRadius = instance.assemblyParams.w * GRRPMaxScale(
+        instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2);
+    // Every triangle of the instance uses the same conservative switch. At
+    // this distance the domain shader's displacement fade is already zero.
+    return worldRadius * _GRRPTessLodScreen.w > 0.25 * max(1e-4, wMin);
+}
+
+float3 CullPoint(GRRPInstance instance, float3 p)
+{
+    return GRRPTransformPointRelative(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, p, _RasterOrigin.xyz);
+}
+
+float InstanceScale(GRRPInstance instance)
+{
+    return GRRPMaxScale(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2);
+}
+
+bool FrustumCull(float3 center, float radius)
+{
+    [unroll]
+    for (uint i = 0; i < 6; i++)
+        if (dot(gPlanes[i].xyz, center) + gPlanes[i].w < -radius)
+            return true;
+    return false;
+}
+
+float ProjectedError(float3 center, float radius, float error)
+{
+    float projected = GRRPProjectedError(center, radius, error, _ViewPosition.xyz - _RasterOrigin.xyz, gLodParams.x, gLodParams.y, IsOrtho());
+    if (IsShadowView() && _LodOrigin.w > 0.0)
+        projected = min(projected, GRRPProjectedError(center, radius, error, _LodOrigin.xyz - _RasterOrigin.xyz, _LodOrigin.w, 0.1, false));
+    return projected;
+}
+
+float TriangleErrorScale(GRRPInstance instance)
+{
+    return (instance.flags & GRRP_INSTANCE_FOLIAGE) != 0u ? _FoliageTriangleErrorScale : 1.0;
+}
+
+bool OcclusionCull(float3 center, float radius)
+{
+    if (!UseHiZ())
+        return false;
+
+    if (_CullPass == 0)
+        return GRRPHiZOccluded(_GRRPHiZ, _HiZParams, _PrevViewProj, GRRPPositionRelative(center, _RasterOrigin.xyz, _PrevRasterOrigin.xyz), radius);
+    return GRRPHiZOccluded(_GRRPHiZ, _HiZParams, _ViewProj, center, radius);
+}
+
+bool VirtualPageCull(float3 center, float radius)
+{
+    return IsVirtualView() && GRRPVsmPageMaskCull(_GRRPVsmPageMask, gViewProj, gLevel, gTexelsPerUnit, center, radius + gShadowNormalBias);
+}
+
+void RequestPage(GRRPMeshData mesh, uint meshIndex, uint page, float priority)
+{
+    uint global = mesh.pageTableOffset + page;
+    uint word = global >> 5;
+    if (word >= _RequestWords)
+        return;
+    uint bit = 1u << (global & 31u);
+    uint previous;
+    InterlockedOr(_GRRPFeedback[_RequestBitsOffset + word], bit, previous);
+    if ((previous & bit) != 0)
+        return;
+    uint index;
+    InterlockedAdd(_GRRPFeedback[0], 1u, index);
+    if (index >= _FeedbackCapacity)
+        return;
+    uint baseIndex = 4 + index * 4;
+    _GRRPFeedback[baseIndex] = meshIndex;
+    _GRRPFeedback[baseIndex + 1] = page;
+    _GRRPFeedback[baseIndex + 2] = asuint(priority);
+    _GRRPFeedback[baseIndex + 3] = 0;
+}
+
+void MarkUsage(uint slot)
+{
+    if (slot < _PageSlotCount)
+        InterlockedOr(_GRRPPageUsage[slot >> 5], 1u << (slot & 31u));
+}
+
+void AppendVisible(uint instanceIndex, uint list, uint clusterIndex)
+{
+    uint index = AddCounter(C_VISIBLE + list, 1);
+    if (index < _ListCapacity)
+    {
+        bool software = list >= GRRP_LIST_SW_OPAQUE;
+        uint materialList = software ? list - GRRP_LIST_SW_OPAQUE : list;
+        uint2 entry = GRRPMakeEntry(instanceIndex & ~GRRP_ENTRY_IMPOSTOR, materialList, clusterIndex);
+        if (software)
+            entry.x |= GRRP_ENTRY_SOFTWARE_TRIANGLE;
+        _GRRPVisibleOut[list * _ListCapacity + index] = entry;
+    }
+}
+
+void AppendVirtualPages(uint instanceIndex, uint list, uint clusterIndex, float3 center, float radius)
+{
+    uint2 p0, p1;
+    if (!GRRPVsmPageRect(gViewProj, gTexelsPerUnit, center, radius + gShadowNormalBias, p0, p1))
+        return;
+    GRRPVsmEmitDirtyPages(_GRRPVsmPageMask, gLevel, p0, p1, _GRRPCounters, C_VISIBLE + list, _GRRPVisibleOut, _GRRPVisiblePagesOut,
+        list * _ListCapacity, _ListCapacity, GRRPMakeEntry(instanceIndex, list, clusterIndex));
+}
+
+[numthreads(64, 1, 1)]
+void ClearCounters(uint id : SV_DispatchThreadID)
+{
+    if (id < 32)
+        _GRRPCounters.Store(id * 4, 0);
+    if (id == 0)
+    {
+        [unroll]
+        for (uint i = 0; i < 18; i++)
+            _GRRPDispatchArgs.Store(i * 4, (i % 3) == 0 ? 0 : 1);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ClearRequestBits(uint id : SV_DispatchThreadID)
+{
+    if (id < _RequestWords)
+        _GRRPFeedback[_RequestBitsOffset + id] = 0;
+}
+
+bool TryEmitVoxels(uint instanceIndex, GRRPInstance instance, GRRPMeshData mesh)
+{
+    if ((_ViewFlags & GRRP_VIEW_NO_VOXELS) != 0u || (instance.flags & GRRP_INSTANCE_VOXELS) == 0u || mesh.voxelLevelCount == 0u)
+        return false;
+    float scale = InstanceScale(instance);
+    float distance = length(CullPoint(instance, mesh.center) - (_ViewPosition.xyz - _RasterOrigin.xyz));
+    if (!IsOrtho() && distance < instance.voxelDistance)
+        return false;
+
+    float projectedScale = scale * gLodParams.z;
+    if (!IsOrtho())
+        projectedScale /= max(distance - instance.boundsRadius, gLodParams.y);
+    if (_GRRPVoxelLevels[mesh.voxelLevelOffset].cellSize * projectedScale > 1.0)
+        return false;
+
+    int chosen = 0;
+    for (int level = (int)mesh.voxelLevelCount - 1; level > 0; level--)
+    {
+        if (_GRRPVoxelLevels[mesh.voxelLevelOffset + level].cellSize * projectedScale <= 1.0)
+        {
+            chosen = level;
+            break;
+        }
+    }
+
+    for (int candidate = chosen; candidate < (int)mesh.voxelLevelCount; candidate++)
+    {
+        GRRPVoxelLevel info = _GRRPVoxelLevels[mesh.voxelLevelOffset + candidate];
+        uint pageStart = info.pageRange & 0xFFFFu;
+        uint pageCount = info.pageRange >> 16;
+        bool resident = true;
+        for (uint p = 0; p < pageCount; p++)
+        {
+            if (_GRRPPageTable[mesh.pageTableOffset + pageStart + p] == GRRP_INVALID)
+            {
+                resident = false;
+                RequestPage(mesh, instance.meshIndex, pageStart + p, 1.0 + candidate);
+            }
+        }
+        if (resident)
+        {
+            uint index;
+            index = AddCounter(C_GROUPS, 1);
+            if (index >= _GroupCapacity)
+                return false;
+            _GRRPGroupList[index] = uint2(PackItem(instanceIndex), VOXEL_ENTRY | (mesh.voxelLevelOffset + candidate));
+            return true;
+        }
+    }
+    // Keep the triangle cut until any requested voxel level has finished streaming.
+    return false;
+}
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/ImpostorCulling.hlsl"
+
+bool TryExpandAssembly(uint instanceIndex, GRRPInstance instance)
+{
+    uint type = asuint(instance.assemblyParams.y);
+    GRRPAssemblyType info = _GRRPAssemblyTypes[type];
+    if (info.ready == 0 || ProjectedError(instance.assemblySphere.xyz - _RasterOrigin.xyz, instance.assemblySphere.w, instance.assemblyParams.x) <= TriangleErrorScale(instance))
+        return false;
+    uint base;
+    _GRRPCounters.InterlockedAdd(_TransientCounterAddress, info.placementCount, base);
+    if (base + info.placementCount > _TransientCapacity)
+        return false;
+    uint work = AddCounter(C_ASSEMBLIES, 1);
+    if (work >= _AssemblyWorkCapacity)
+        return false;
+    _GRRPAssemblyWork[work] = uint4(PackItem(instanceIndex), _TransientBase + base, type, 0);
+    return true;
+}
+
+float4x4 RowsToMatrix(float4 r0, float4 r1, float4 r2)
+{
+    return float4x4(r0, r1, r2, float4(0, 0, 0, 1));
+}
+
+// Chunks visible in any view of the pass. Occlusion stays per instance, so the second pass
+// re-tests occluded instances as before.
+[numthreads(64, 1, 1)]
+void CullChunks(uint id : SV_DispatchThreadID)
+{
+    if (id >= _ChunkCount)
+        return;
+    float4 sphere = _GRRPInstanceChunks[id];
+    if (sphere.w < 0.0)
+        return;
+    float3 center = sphere.xyz - _RasterOrigin.xyz;
+    uint views = ViewCount();
+    for (uint level = 0; level < views; level++)
+    {
+        SelectView(level);
+        if (!FrustumCull(center, sphere.w) && !VirtualPageCull(center, sphere.w))
+        {
+            _GRRPVisibleChunks[AddCounter(C_CHUNKS, 1)] = id;
+            return;
+        }
+    }
+}
+
+[numthreads(1, 1, 1)]
+void PrepareChunks(uint id : SV_DispatchThreadID)
+{
+    uint count = min(LoadCounter(C_CHUNKS), _ChunkCount);
+    _GRRPDispatchArgs.Store3(A_CHUNKS, uint3(min(count, GROUPS_PER_ROW), (count + GROUPS_PER_ROW - 1) / GROUPS_PER_ROW, 1));
+}
+
+// Pass 0 runs one group per visible chunk, one thread per instance of the chunk; the post pass
+// runs one thread per instance occluded in pass 0.
+[numthreads(INSTANCES_PER_CHUNK, 1, 1)]
+void CullInstances(uint3 group : SV_GroupID, uint thread : SV_GroupIndex, uint3 dispatchThread : SV_DispatchThreadID)
+{
+    uint instanceIndex;
+    if (_CullPass == 0)
+    {
+        uint slot = group.y * GROUPS_PER_ROW + group.x;
+        if (slot >= min(LoadCounter(C_CHUNKS), _ChunkCount))
+            return;
+        instanceIndex = _GRRPVisibleChunksRead[slot] * INSTANCES_PER_CHUNK + thread;
+        if (instanceIndex >= _InstanceCount)
+            return;
+    }
+    else
+    {
+        uint id = dispatchThread.x;
+        if (id >= min(LoadCounter(C_POST_INSTANCES), _PostInstanceCapacity))
+            return;
+        instanceIndex = _GRRPPostInstances[id];
+    }
+
+    GRRPInstance instance = _GRRPInstances[instanceIndex];
+    uint required = GRRP_INSTANCE_ENABLED | GRRP_INSTANCE_RESIDENT | (IsShadowView() ? GRRP_INSTANCE_SHADOWS : 0u);
+    if ((instance.flags & required) != required)
+        return;
+    if (!IsShadowView() && (instance.flags & GRRP_INSTANCE_SHADOWS_ONLY) != 0u)
+        return;
+    uint layer = (instance.flags >> 8) & 31u;
+    if ((_CullingMask & (1u << layer)) == 0)
+        return;
+    GRRPMeshData mesh = _GRRPMeshes[instance.meshIndex];
+
+    uint views = ViewCount();
+    for (uint level = 0; level < views; level++)
+    {
+        SelectView(level);
+        float3 center = CullPoint(instance, mesh.center);
+        if (FrustumCull(center, instance.boundsRadius) || VirtualPageCull(center, instance.boundsRadius))
+            continue;
+        if (OcclusionCull(center, instance.boundsRadius))
+        {
+            if (_CullPass != 0)
+                continue;
+            uint index = AddCounter(C_POST_INSTANCES, 1);
+            if (index < _PostInstanceCapacity)
+            {
+                _GRRPPostInstances[index] = instanceIndex;
+                continue;
+            }
+            // Keep work when the history retest queue is full.
+        }
+        // A proxy can only be chosen if none of its triangles need the shadow displacement path.
+        bool shadowPartition = IsShadowView() && (_GRRPTessShadowPartition != 0u || _GRRPTessListMask != 0u);
+        bool displaced = shadowPartition
+            ? instance.assemblyParams.w > 0.0 || (instance.flags & GRRP_INSTANCE_ASSEMBLY) != 0u
+            : NeedsTessellation(instance);
+        uint impostor = displaced ? 0u : TryEmitImpostor(instanceIndex, instance, mesh, center);
+        if (impostor == 2u)
+            continue;
+        if (impostor == 0u)
+        {
+            // Choose voxels before the triangle assembly/proxy cut, which uses triangle error.
+            if (!displaced && TryEmitVoxels(instanceIndex, instance, mesh))
+                continue;
+            if ((instance.flags & GRRP_INSTANCE_ASSEMBLY) != 0 && TryExpandAssembly(instanceIndex, instance))
+                continue;
+        }
+
+        uint count = mesh.rootCount;
+        uint start = AddCounter(C_NODE_WRITE, count);
+        for (uint r = 0; r < count; r++)
+            if (start + r < _NodeCapacity)
+                _GRRPNodeQueue[start + r] = uint2(PackItem(instanceIndex) | (impostor != 0u ? GRRP_ENTRY_IMPOSTOR : 0u), mesh.nodeOffset + r);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void PrepareAssemblies(uint id : SV_DispatchThreadID)
+{
+    uint count = min(LoadCounter(C_ASSEMBLIES), _AssemblyWorkCapacity);
+    _GRRPDispatchArgs.Store3(A_ASSEMBLIES, uint3(min(count, GROUPS_PER_ROW), (count + GROUPS_PER_ROW - 1) / GROUPS_PER_ROW, 1));
+}
+
+[numthreads(64, 1, 1)]
+void ExpandAssemblies(uint3 gid : SV_GroupID, uint tid : SV_GroupThreadID)
+{
+    uint workIndex = gid.x + gid.y * GROUPS_PER_ROW;
+    if (workIndex >= min(LoadCounter(C_ASSEMBLIES), _AssemblyWorkCapacity))
+        return;
+    uint4 work = _GRRPAssemblyWork[workIndex];
+    uint rootIndex = ItemIndex(work.x);
+    SelectView(ItemLevel(work.x));
+    GRRPInstance root = _GRRPInstancesOut[rootIndex];
+    GRRPAssemblyType info = _GRRPAssemblyTypes[work.z];
+    float4x4 current = RowsToMatrix(root.objectToWorld0, root.objectToWorld1, root.objectToWorld2);
+    float4x4 previous = RowsToMatrix(root.prevObjectToWorld0, root.prevObjectToWorld1, root.prevObjectToWorld2);
+    uint inherited = root.flags & (GRRP_INSTANCE_SHADOWS | GRRP_INSTANCE_SHADOWS_ONLY | GRRP_INSTANCE_STATIC | GRRP_INSTANCE_WPO | (31u << 8));
+
+    for (uint i = tid; i < info.placementCount; i += 64)
+    {
+        GRRPAssemblyPlacement placement = _GRRPAssemblyPlacements[info.placementStart + i];
+        GRRPAssemblyPart part = _GRRPAssemblyParts[info.partStart + placement.part];
+        GRRPMeshData mesh = _GRRPMeshes[part.meshIndex];
+        float4x4 local = RowsToMatrix(placement.row0, placement.row1, placement.row2);
+        float4x4 world = mul(current, local);
+        float4x4 worldPrevious = mul(previous, local);
+
+        GRRPInstance instance;
+        instance.objectToWorld0 = world[0];
+        instance.objectToWorld1 = world[1];
+        instance.objectToWorld2 = world[2];
+        instance.prevObjectToWorld0 = worldPrevious[0];
+        instance.prevObjectToWorld1 = worldPrevious[1];
+        instance.prevObjectToWorld2 = worldPrevious[2];
+        instance.meshIndex = part.meshIndex;
+        instance.materialOffset = part.materialOffset;
+        instance.flags = inherited | GRRP_INSTANCE_ENABLED | GRRP_INSTANCE_RESIDENT | GRRP_INSTANCE_PART | part.flags;
+        instance.voxelDistance = 0.0;
+        float3 center = CullPoint(instance, mesh.center);
+        instance.boundsCenter = center + _RasterOrigin.xyz;
+        float radius = asfloat(part.padding) * 1.732051;
+        instance.boundsRadius = (mesh.radius + radius) * InstanceScale(instance);
+        instance.assemblySphere = 0.0;
+        instance.assemblyParams = float4(0.0, 0.0, asfloat(rootIndex), radius);
+        uint instanceIndex = work.y + i;
+        _GRRPInstancesOut[instanceIndex] = instance;
+
+        if (FrustumCull(center, instance.boundsRadius) || VirtualPageCull(center, instance.boundsRadius))
+            continue;
+        uint count = mesh.rootCount;
+        uint start = AddCounter(C_NODE_WRITE, count);
+        for (uint r = 0; r < count; r++)
+            if (start + r < _NodeCapacity)
+                _GRRPNodeQueue[start + r] = uint2(PackItem(instanceIndex), mesh.nodeOffset + r);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void AdvanceNodes(uint id : SV_DispatchThreadID)
+{
+    uint start = LoadCounter(C_NODE_END);
+    uint end = min(LoadCounter(C_NODE_WRITE), _NodeCapacity);
+    StoreCounter(C_NODE_START, start);
+    StoreCounter(C_NODE_END, end);
+    uint count = end > start ? end - start : 0;
+    _GRRPDispatchArgs.Store3(A_NODES, uint3((count + 63) / 64, 1, 1));
+}
+
+[numthreads(64, 1, 1)]
+void CullNodes(uint id : SV_DispatchThreadID)
+{
+    uint start = LoadCounter(C_NODE_START);
+    uint end = LoadCounter(C_NODE_END);
+    if (start + id >= end)
+        return;
+
+    uint2 item = _GRRPNodeQueue[start + id];
+    SelectView(ItemLevel(item.x));
+    GRRPInstance instance = _GRRPInstances[ItemIndex(item.x)];
+    GRRPMeshData mesh = _GRRPMeshes[instance.meshIndex];
+    GRRPNode node = _GRRPNodes[item.y];
+    float scale = InstanceScale(instance);
+    float3 center = CullPoint(instance, node.center);
+    float radius = (node.radius + instance.assemblyParams.w) * scale;
+
+    if (FrustumCull(center, radius) || VirtualPageCull(center, radius))
+        return;
+    if (ProjectedError(center, radius, node.error * scale) <= TriangleErrorScale(instance))
+        return;
+
+    if (node.group >= 0)
+    {
+        uint index = AddCounter(C_GROUPS, 1);
+        if (index < _GroupCapacity)
+            _GRRPGroupList[index] = uint2(item.x, mesh.groupOffset + (uint)node.group);
+        return;
+    }
+
+    uint childCount = node.childCount;
+    uint childStart = AddCounter(C_NODE_WRITE, childCount);
+    for (uint c = 0; c < childCount; c++)
+        if (childStart + c < _NodeCapacity)
+            _GRRPNodeQueue[childStart + c] = uint2(item.x, mesh.nodeOffset + node.childOffset + c);
+}
+
+[numthreads(1, 1, 1)]
+void PrepareGroups(uint id : SV_DispatchThreadID)
+{
+    uint count = min(LoadCounter(C_GROUPS), _GroupCapacity);
+    _GRRPDispatchArgs.Store3(A_GROUPS, uint3(min(count, GROUPS_PER_ROW), (count + GROUPS_PER_ROW - 1) / GROUPS_PER_ROW, 1));
+}
+
+void ProcessCluster(uint instanceIndex, GRRPInstance instance, GRRPMeshData mesh, uint clusterIndex,
+    GRRPCluster cluster, float scale, bool voxel)
+{
+    float3 center = CullPoint(instance, cluster.center);
+    float radius = (cluster.radius + instance.assemblyParams.w) * scale;
+    if (FrustumCull(center, radius) || VirtualPageCull(center, radius))
+        return;
+
+    uint slot = _GRRPPageTable[mesh.pageTableOffset + cluster.page];
+    if (slot == GRRP_INVALID)
+        return;
+
+    if (OcclusionCull(center, radius))
+    {
+        if (_CullPass != 0)
+            return;
+        uint index = AddCounter(C_POST_CLUSTERS, 1);
+        if (index < _PostClusterCapacity)
+        {
+            _GRRPPostClusters[index] = uint2(instanceIndex | (voxel ? VOXEL_ENTRY : 0u), clusterIndex);
+            return;
+        }
+        // If the history retest queue is full, submit the cluster in the first pass.
+    }
+
+    if (voxel && _GRRPTessShadowPartition == GRRP_SHADOW_TESSELLATION_CASTERS)
+        return;
+    uint list = GRRP_LIST_VOXEL;
+    if (!voxel)
+    {
+        uint material = _GRRPInstanceMaterials[instance.materialOffset + GRRPClusterSubmesh(cluster.counts)];
+        uint flags = _GRRPMaterials[material].flags;
+        bool tessellated = (flags & GRRP_MATERIAL_TESSELLATED) != 0u;
+        if ((_GRRPTessShadowPartition == GRRP_SHADOW_TESSELLATION_CASTERS && !tessellated) ||
+            (_GRRPTessShadowPartition == GRRP_SHADOW_OTHER_CASTERS && tessellated))
+            return;
+
+        list = (flags & GRRP_MATERIAL_MASKED) != 0u ? GRRP_LIST_MASKED : GRRP_LIST_OPAQUE;
+        if ((_GRRPTessListMask & (1u << list)) != 0u && tessellated && (IsShadowView() || NeedsTessellation(instance)))
+        {
+            uint index = AddCounter(C_VISIBLE + GRRP_LIST_TESSELLATED, 1);
+            if (index < GRRP_TESS_CLUSTER_CAPACITY)
+            {
+                MarkUsage(slot);
+                _GRRPVisibleOut[_GRRPTessVisibleBase + index] =
+                    GRRPMakeEntry(instanceIndex & ~GRRP_ENTRY_IMPOSTOR, list, clusterIndex);
+                return;
+            }
+            // Retain the base cluster if the view's tessellation work queue is full.
+        }
+        if (_SoftwareTrianglePixels > 0.0 && !IsShadowView())
+        {
+            // Reserve room in the material's hardware list for any software candidate that
+            // needs hardware clipping or exceeds the exact raster bound.
+            if (AddCounter(C_TRIANGLES + list, 1) >= _ListCapacity)
+                return;
+            if (ShouldRasterInSoftware(center, radius, GRRPClusterTriangleCount(cluster.counts), _SoftwareTrianglePixels))
+                list += GRRP_LIST_SW_OPAQUE;
+        }
+    }
+    MarkUsage(slot);
+    if (IsVirtualView())
+        AppendVirtualPages(instanceIndex, list, clusterIndex, center, radius);
+    else
+        AppendVisible(instanceIndex, list, clusterIndex);
+}
+
+[numthreads(32, 1, 1)]
+void CullClusters(uint3 gid : SV_GroupID, uint tid : SV_GroupThreadID)
+{
+    uint linearIndex = gid.x + gid.y * GROUPS_PER_ROW;
+    if (linearIndex >= min(LoadCounter(C_GROUPS), _GroupCapacity))
+        return;
+
+    uint2 item = _GRRPGroupList[linearIndex];
+    SelectView(ItemLevel(item.x));
+    GRRPInstance instance = _GRRPInstances[ItemIndex(item.x)];
+    GRRPMeshData mesh = _GRRPMeshes[instance.meshIndex];
+
+    float scale = InstanceScale(instance);
+    if (item.y & VOXEL_ENTRY)
+    {
+        GRRPVoxelLevel level = _GRRPVoxelLevels[item.y & ~VOXEL_ENTRY];
+        for (uint c = tid; c < level.clusterCount; c += 32)
+        {
+            uint clusterIndex = mesh.clusterOffset + level.clusterStart + c;
+            ProcessCluster(item.x, instance, mesh, clusterIndex, _GRRPClusters[clusterIndex], scale, true);
+        }
+        return;
+    }
+
+    GRRPGroup group = _GRRPGroups[item.y];
+    uint groupPage = GRRPGroupPage(group.pageAndDepth);
+    if (_GRRPPageTable[mesh.pageTableOffset + groupPage] == GRRP_INVALID)
+        return;
+
+    for (uint c = tid; c < group.clusterCount; c += 32)
+    {
+        uint clusterIndex = mesh.clusterOffset + group.clusterStart + c;
+        GRRPCluster cluster = _GRRPClusters[clusterIndex];
+        if ((item.x & GRRP_ENTRY_IMPOSTOR) != 0u && ImpostorReplacesSubmesh(mesh, GRRPClusterSubmesh(cluster.counts)))
+            continue;
+        if (cluster.refined >= 0)
+        {
+            GRRPGroup refined = _GRRPGroups[mesh.groupOffset + (uint)cluster.refined];
+            float3 refinedCenter = CullPoint(instance, refined.center);
+            float refinedRadius = (refined.radius + instance.assemblyParams.w) * scale;
+            float refinedError = ProjectedError(refinedCenter, refinedRadius, refined.error * scale);
+            if (refinedError > TriangleErrorScale(instance))
+            {
+                uint refinedPage = GRRPGroupPage(refined.pageAndDepth);
+                if (_GRRPPageTable[mesh.pageTableOffset + refinedPage] != GRRP_INVALID)
+                    continue;
+                if (!FrustumCull(refinedCenter, refinedRadius))
+                    RequestPage(mesh, instance.meshIndex, refinedPage, refinedError);
+            }
+        }
+        ProcessCluster(item.x, instance, mesh, clusterIndex, cluster, scale, false);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void PreparePostPass(uint id : SV_DispatchThreadID)
+{
+    StoreCounter(C_NODE_START, 0);
+    StoreCounter(C_NODE_END, 0);
+    StoreCounter(C_NODE_WRITE, 0);
+    StoreCounter(C_GROUPS, 0);
+    StoreCounter(C_ASSEMBLIES, 0);
+    uint instances = min(LoadCounter(C_POST_INSTANCES), _PostInstanceCapacity);
+    uint clusters = min(LoadCounter(C_POST_CLUSTERS), _PostClusterCapacity);
+    _GRRPDispatchArgs.Store3(A_POST_INSTANCES, uint3((instances + 63) / 64, 1, 1));
+    _GRRPDispatchArgs.Store3(A_POST_CLUSTERS, uint3((clusters + 63) / 64, 1, 1));
+}
+
+[numthreads(64, 1, 1)]
+void CullPostClusters(uint id : SV_DispatchThreadID)
+{
+    if (id >= min(LoadCounter(C_POST_CLUSTERS), _PostClusterCapacity))
+        return;
+    uint2 item = _GRRPPostClusters[id];
+    bool voxel = (item.x & VOXEL_ENTRY) != 0;
+    uint instanceIndex = item.x & ~VOXEL_ENTRY;
+    SelectView(0);
+    GRRPInstance instance = _GRRPInstances[ItemIndex(instanceIndex)];
+    GRRPMeshData mesh = _GRRPMeshes[instance.meshIndex];
+    ProcessCluster(instanceIndex, instance, mesh, item.y, _GRRPClusters[item.y], InstanceScale(instance), voxel);
+}
+
+[numthreads(GRRP_LIST_COUNT, 1, 1)]
+void BuildRasterArgs(uint list : SV_DispatchThreadID)
+{
+    if (list >= GRRP_LIST_COUNT)
+        return;
+    if (list == 0 && IsVirtualView() && (LoadCounter(C_NODE_WRITE) > _NodeCapacity ||
+        LoadCounter(C_GROUPS) > _GroupCapacity || LoadCounter(C_ASSEMBLIES) > _AssemblyWorkCapacity))
+    {
+        uint previous;
+        _GRRPCounters.InterlockedOr(GRRP_VSM_RASTER_OVERFLOW * 4, 1u, previous);
+    }
+    uint capacity = list == GRRP_LIST_TESSELLATED ? GRRP_TESS_CLUSTER_CAPACITY : _ListCapacity;
+    uint total = min(LoadCounter(C_VISIBLE + list), capacity);
+    uint offset = 0;
+    if (_RasterPass == 0)
+        StoreCounter(C_PASS1 + list, total);
+    else
+        offset = min(LoadCounter(C_PASS1 + list), total);
+    uint count = total - offset;
+    GRRPStoreRasterArgs(_GRRPRasterArgs, GRRPRasterArgsOffset(_RasterPass, list), list * _ListCapacity + offset, count);
+    if (list < GRRP_TRIANGLE_LIST_COUNT)
+        GRRPStoreRasterArgs(_GRRPRasterArgs, GRRPFallbackArgsOffset(_RasterPass, list), 0, 0);
+}

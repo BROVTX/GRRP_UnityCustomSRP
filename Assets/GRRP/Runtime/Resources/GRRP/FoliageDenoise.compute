@@ -1,0 +1,502 @@
+#pragma kernel Temporal
+#pragma kernel Resolve
+#pragma kernel TemporalJitter GRRP_FOLIAGE_EDGE_HISTORY
+#pragma kernel ResolveJitter GRRP_FOLIAGE_EDGE_HISTORY
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/ScreenSpaceSampling.hlsl"
+
+Texture2D<uint> _FoliageOwners, _FoliageTiles;
+Texture2D<uint2> _FoliageGuide;
+Texture2D<float> _GRRPDepth;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float4> _GRRPGBuffer1;
+Texture2D<float4> _FoliageSource, _FoliageHistory, _FoliageBackground;
+RWTexture2D<uint2> _FoliageGuideOut;
+RWTexture2D<float4> _FoliageHistoryOut, _FoliageBackgroundOut, _FoliageOutput;
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+Texture2D<uint> _FoliageCoverage;
+RWTexture2D<uint> _FoliageCoverageOut;
+#endif
+
+float4 _FoliageSize;          // guide dimensions, classification tile dimensions
+float4 _FoliageSettings;      // history weight, color clamp, spatial radius, strength
+float4 _FoliageProjection;    // pixel footprint, orthographic, near, far
+float4 _FoliageReprojection;  // camera jitter delta, history stride, 1 = dithered coverage, 2 = subpixel coverage only
+
+static const int2 kFoliageAxes[4] = { int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1) };
+
+bool InRender(int2 p) { return all(p >= 0) && all(p < (int2)_GRRPScreenSize.xy); }
+bool InGuide(int2 p) { return all(p >= 0) && all(p < (int2)_FoliageSize.xy); }
+
+bool HasVoxelTile(int2 pixel)
+{
+    int2 lo = max(pixel - 2, 0) >> 3;
+    int2 hi = min((pixel + 2) >> 3, (int2)_FoliageSize.zw - 1);
+    if (_FoliageTiles[lo] != 0)
+        return true;
+    if (hi.x != lo.x && _FoliageTiles[int2(hi.x, lo.y)] != 0)
+        return true;
+    if (hi.y != lo.y && _FoliageTiles[int2(lo.x, hi.y)] != 0)
+        return true;
+    return all(hi != lo) && _FoliageTiles[hi] != 0;
+}
+
+uint VoxelOwner(int2 p)
+{
+    if (!InRender(p))
+        return 0;
+    uint owner = _FoliageOwners[p];
+    // A regular draw can replace the depth and G-buffer after visibility resolve.
+    return owner != 0 && abs(_GRRPGBuffer1[p].a - GRRP_VOXEL_GBUFFER_MARKER) < 0.1 ? owner : 0;
+}
+
+float EyeDepth(float depth)
+{
+#if !UNITY_REVERSED_Z
+    depth = 1.0 - depth;
+#endif
+    float nearPlane = _FoliageProjection.z;
+    float farPlane = _FoliageProjection.w;
+    return _FoliageProjection.y > 0.5 ? lerp(farPlane, nearPlane, depth) :
+        rcp(lerp(rcp(farPlane), rcp(nearPlane), depth));
+}
+
+float PixelFootprint(float depth)
+{
+    return max(0.001, _FoliageProjection.x * (_FoliageProjection.y > 0.5 ? 1.0 : depth));
+}
+
+float DepthWeight(float sampleDepth, float depth, float pixels)
+{
+    float delta = abs(sampleDepth - depth) / (pixels * PixelFootprint(depth));
+    return saturate(1.0 - delta * delta);
+}
+
+uint PackDepth(float depth, uint age) { return (asuint(depth) & ~127u) | min(age, 127u); }
+float GuideDepth(uint2 guide) { return asfloat(guide.y & ~127u); }
+
+struct VoxelSample
+{
+    int2 pixel;
+    uint owner;
+    float depth;
+    float deviceDepth;
+};
+
+void FindVoxel(inout VoxelSample sample, int2 p)
+{
+    uint owner = VoxelOwner(p);
+    if (owner == 0)
+        return;
+    float deviceDepth = _GRRPDepth[p];
+    float depth = EyeDepth(deviceDepth);
+    if (depth >= sample.depth)
+        return;
+    sample.pixel = p;
+    sample.owner = owner;
+    sample.depth = depth;
+    sample.deviceDepth = deviceDepth;
+}
+
+void GatherHistory(int2 p, VoxelSample sample, float expectedDepth, float weight,
+    inout float4 history, inout float total, inout uint age)
+{
+    if (!InGuide(p) || weight <= 0.0)
+        return;
+    uint2 guide = _FoliageGuide[p];
+    if (guide.x != sample.owner)
+        return;
+    weight *= DepthWeight(GuideDepth(guide), expectedDepth, 4.0);
+    if (weight <= 0.0)
+        return;
+    history += _FoliageHistory[p] * weight;
+    total += weight;
+    age = max(age, guide.y & 127u);
+}
+
+void GatherBackground(int2 p, float minimumDepth, inout float3 background, inout float total)
+{
+    if (InRender(p) && VoxelOwner(p) == 0 && EyeDepth(_GRRPDepth[p]) >= minimumDepth)
+    {
+        background += _FoliageSource[p].rgb;
+        total += 1.0;
+    }
+}
+
+void IncludeColorBounds(int2 p, VoxelSample anchor, inout float3 colorMin, inout float3 colorMax, inout float count)
+{
+    if (VoxelOwner(p) != anchor.owner || DepthWeight(EyeDepth(_GRRPDepth[p]), anchor.depth, 4.0) <= 0.0)
+        return;
+    float3 color = _FoliageSource[p].rgb;
+    colorMin = min(colorMin, color);
+    colorMax = max(colorMax, color);
+    count += 1.0;
+}
+
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+// The half-resolution guide shares color and depth across a 2x2 block.
+// Keep a separate byte per pixel for coverage, with 255 reserved for unrelated surfaces.
+static const uint kCoverageInvalid = 255u;
+static const uint kCoverageFull = 254u;
+
+uint CoverageShift(uint2 p, uint stride)
+{
+    uint2 lane = p % stride;
+    return (lane.y * stride + lane.x) * 8u;
+}
+
+uint ReadCoverage(uint packed, uint shift) { return (packed >> shift) & 255u; }
+uint WriteCoverage(uint packed, uint shift, uint coverage)
+{
+    return (packed & ~(255u << shift)) | (coverage << shift);
+}
+
+uint AccumulateCoverage(uint2 p, uint stride, uint coverage, VoxelSample anchor, float expectedDepth, float2 motion)
+{
+    float2 uv = GRRPReprojectScreenPixel(p, motion, _FoliageReprojection.xy);
+    if (any(uv < 0.0) || any(uv >= 1.0))
+        return coverage;
+
+    uint2 previousPixel = min((uint2)(uv * _GRRPScreenSize.xy), (uint2)_GRRPScreenSize.xy - 1u);
+    uint2 cell = previousPixel / stride;
+    uint2 guide = _FoliageGuide[cell];
+    if (guide.x != anchor.owner)
+        return coverage;
+
+    float depthWeight = DepthWeight(GuideDepth(guide), expectedDepth, 4.0);
+    uint previous = ReadCoverage(_FoliageCoverage[cell], CoverageShift(previousPixel, stride));
+    if (depthWeight <= 0.0 || previous == kCoverageInvalid)
+        return coverage;
+
+    float age = min((guide.y & 127u) + 1u, 127u);
+    float weight = min(_FoliageSettings.x, 1.0 - rcp(age)) * saturate(2.0 * depthWeight);
+    float filtered = lerp((float)coverage, (float)previous, weight);
+    // Keep low-amplitude changes moving even at high history weights.
+    uint hash = (p.x * 73u + p.y * 151u + (uint)GRRPFrameIndex() * 197u) & 255u;
+    return min(kCoverageFull, (uint)floor(filtered + (hash + 0.5) / 256.0));
+}
+#endif
+
+[numthreads(8, 8, 1)]
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+void TemporalJitter(uint2 id : SV_DispatchThreadID)
+#else
+void Temporal(uint2 id : SV_DispatchThreadID)
+#endif
+{
+    if (any(id >= (uint2)_FoliageSize.xy))
+        return;
+    _FoliageGuideOut[id] = 0;
+    uint stride = (uint)_FoliageReprojection.z;
+    int2 first = (int2)(id * stride);
+    int2 center = min(first + (int)(stride / 2), (int2)_GRRPScreenSize.xy - 1);
+    if (!HasVoxelTile(center))
+        return;
+
+    VoxelSample anchor = (VoxelSample)0;
+    anchor.depth = 1e30;
+    [loop]
+    for (uint y = 0; y < stride; y++)
+        [loop]
+        for (uint x = 0; x < stride; x++)
+            FindVoxel(anchor, first + int2(x, y));
+
+    if (anchor.owner == 0 && _FoliageReprojection.w > 0.5)
+    {
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+        // Include the one-pixel ring on both sides of a half-resolution cell.
+        int last = (int)stride;
+        [loop]
+        for (int edge = 0; edge <= last + 1; edge++)
+        {
+            FindVoxel(anchor, first + int2(edge - 1, -1));
+            FindVoxel(anchor, first + int2(edge - 1, last));
+            if (edge < last)
+            {
+                FindVoxel(anchor, first + int2(-1, edge));
+                FindVoxel(anchor, first + int2(last, edge));
+            }
+        }
+#else
+        [unroll]
+        for (uint i = 0; i < 4; i++)
+        {
+            FindVoxel(anchor, center + kFoliageAxes[i]);
+            FindVoxel(anchor, center - kFoliageAxes[i]);
+        }
+#endif
+    }
+    if (anchor.owner == 0)
+        return;
+
+    bool filterCoverage = _FoliageReprojection.w > 0.5;
+    float minimumDepth = anchor.depth - 0.25 * PixelFootprint(anchor.depth);
+    float3 foreground = 0.0, background = 0.0;
+    float3 colorMin = 65504.0, colorMax = 0.0;
+    float foregroundCount = 0.0, backgroundCount = 0.0;
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+    uint coverage = 0xffffffffu;
+#endif
+    [loop]
+    for (uint y = 0; y < stride; y++)
+    {
+        [loop]
+        for (uint x = 0; x < stride; x++)
+        {
+            int2 p = first + int2(x, y);
+            if (!InRender(p))
+                continue;
+            uint owner = VoxelOwner(p);
+            float depth = EyeDepth(_GRRPDepth[p]);
+            if (owner == anchor.owner && DepthWeight(depth, anchor.depth, 4.0) > 0.0)
+            {
+                float3 color = _FoliageSource[p].rgb;
+                foreground += color;
+                foregroundCount += 1.0;
+                colorMin = min(colorMin, color);
+                colorMax = max(colorMax, color);
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+                coverage = WriteCoverage(coverage, (y * stride + x) * 8u, kCoverageFull);
+#endif
+            }
+            else if (filterCoverage && owner == 0 && depth >= minimumDepth)
+            {
+                background += _FoliageSource[p].rgb;
+                backgroundCount += 1.0;
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+                coverage = WriteCoverage(coverage, (y * stride + x) * 8u, 0u);
+#endif
+            }
+        }
+    }
+    float samples = foregroundCount + backgroundCount;
+    if (samples <= 0.0)
+        return;
+    float4 filtered = float4(foreground, foregroundCount) / samples;
+
+    uint age = 1;
+    if (_FoliageSettings.x > 0.0)
+    {
+        float2 motion = _GRRPVelocity[anchor.pixel];
+        float2 uv = GRRPReprojectScreenPixel((uint2)center, motion, _FoliageReprojection.xy);
+        // Recover the physical voxel position. Coverage history remains on the pixel grid
+        // so successive raster offsets contribute different samples to each pixel.
+        float2 anchorUV = (anchor.pixel + 0.5 - _GRRPVoxelJitter.xy) * _GRRPScreenSize.zw;
+        float3 position = GRRPReconstructCameraRelativePosition(anchorUV, anchor.deviceDepth);
+        float3 previous = position + (_GRRPCameraOrigin - _GRRPPrevCameraOrigin);
+        float4 prevClip = mul(_GRRPRelativePrevViewProj, float4(previous, 1.0));
+        float expectedDepth = _FoliageProjection.y > 0.5 ? EyeDepth(prevClip.z / prevClip.w) : prevClip.w;
+        if (all(uv >= 0.0) && all(uv < 1.0))
+        {
+            float2 grid = GRRPScreenGridCoord(uv * _GRRPScreenSize.xy - 0.5, _FoliageSize.xy, stride);
+            int2 base = (int2)floor(grid);
+            float2 f = frac(grid);
+            float4 history = 0.0;
+            float total = 0.0;
+            uint previousAge = 0;
+            [unroll]
+            for (int i = 0; i < 4; i++)
+            {
+                int2 offset = int2(i & 1, i >> 1);
+                float2 w = lerp(1.0 - f, f, (float2)offset);
+                GatherHistory(base + offset, anchor, expectedDepth, w.x * w.y, history, total, previousAge);
+            }
+            if (total > 0.04)
+            {
+                history /= total;
+                // A binary coverage sample is not a useful bound for temporal coverage.
+                if (_FoliageSettings.y > 0.0 && history.a > 1e-4)
+                {
+                    float count = foregroundCount;
+                    if (count < 2.0)
+                    {
+                        [unroll]
+                        for (uint i = 0; i < 2; i++)
+                        {
+                            IncludeColorBounds(anchor.pixel + kFoliageAxes[i], anchor, colorMin, colorMax, count);
+                            IncludeColorBounds(anchor.pixel - kFoliageAxes[i], anchor, colorMin, colorMax, count);
+                        }
+                    }
+                    if (count >= 2.0)
+                    {
+                        float3 color = history.rgb / history.a;
+                        float3 band = 0.04 + 0.15 * colorMax + 0.5 * (colorMax - colorMin);
+                        float3 clamped = clamp(color, colorMin - band, colorMax + band);
+                        history.rgb = lerp(color, clamped, _FoliageSettings.y) * history.a;
+                    }
+                }
+                age = min(previousAge + 1, 127u);
+                float weight = min(_FoliageSettings.x, 1.0 - rcp((float)age)) * saturate(2.0 * total);
+                filtered = lerp(filtered, history, weight);
+            }
+        }
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+        [loop]
+        for (uint lane = 0; lane < stride * stride; lane++)
+        {
+            uint shift = lane * 8u;
+            uint current = ReadCoverage(coverage, shift);
+            if (current == kCoverageInvalid)
+                continue;
+            uint2 p = (uint2)first + uint2(lane % stride, lane / stride);
+            coverage = WriteCoverage(coverage, shift, AccumulateCoverage(p, stride, current, anchor, expectedDepth, motion));
+        }
+#endif
+    }
+
+    if (filterCoverage && backgroundCount == 0.0)
+    {
+        [unroll]
+        for (uint i = 0; i < 2; i++)
+        {
+            GatherBackground(center + kFoliageAxes[i], minimumDepth, background, backgroundCount);
+            GatherBackground(center - kFoliageAxes[i], minimumDepth, background, backgroundCount);
+        }
+    }
+    _FoliageHistoryOut[id] = filtered;
+    _FoliageBackgroundOut[id] = float4(background / max(backgroundCount, 1.0), saturate(backgroundCount));
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+    _FoliageCoverageOut[id] = coverage;
+#endif
+    _FoliageGuideOut[id] = uint2(anchor.owner, PackDepth(anchor.depth, age));
+}
+
+bool InteriorHole(int2 p, uint owner, float depth)
+{
+    [unroll]
+    for (uint i = 0; i < 4; i++)
+    {
+        int2 a = p + kFoliageAxes[i], b = p - kFoliageAxes[i];
+        if (VoxelOwner(a) == owner && VoxelOwner(b) == owner &&
+            DepthWeight(EyeDepth(_GRRPDepth[a]), depth, 4.0) > 0.0 &&
+            DepthWeight(EyeDepth(_GRRPDepth[b]), depth, 4.0) > 0.0)
+            return true;
+    }
+    return false;
+}
+
+void GatherSpatial(int2 p, uint owner, float depth, float weight, inout float4 foliage, inout float4 background, inout float total)
+{
+    if (!InGuide(p) || weight <= 0.0)
+        return;
+    uint2 guide = _FoliageGuide[p];
+    if (guide.x != owner)
+        return;
+    weight *= DepthWeight(GuideDepth(guide), depth, 4.0 + _FoliageSettings.z);
+    if (weight <= 0.0)
+        return;
+
+    foliage += _FoliageHistory[p] * weight;
+    float4 bg = _FoliageBackground[p];
+    background += float4(bg.rgb * bg.a, bg.a) * weight;
+    total += weight;
+}
+
+[numthreads(8, 8, 1)]
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+void ResolveJitter(uint2 id : SV_DispatchThreadID)
+#else
+void Resolve(uint2 id : SV_DispatchThreadID)
+#endif
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy) || !HasVoxelTile((int2)id))
+        return;
+
+    uint stride = (uint)_FoliageReprojection.z;
+    int2 p = (int2)id;
+    int2 cell = (int2)(id / stride);
+    uint owner = VoxelOwner(p);
+    bool voxel = owner != 0;
+    bool filterCoverage = _FoliageReprojection.w > 0.5;
+    float depth = EyeDepth(_GRRPDepth[p]);
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+    float edgeCoverage = -1.0;
+    uint2 guide = _FoliageGuide[cell];
+    bool ditheredCoverage = _FoliageReprojection.w < 1.5;
+#endif
+    if (!voxel)
+    {
+        if (!filterCoverage)
+            return;
+#if !defined(GRRP_FOLIAGE_EDGE_HISTORY)
+        uint2 guide = _FoliageGuide[cell];
+#endif
+        owner = guide.x;
+        if (owner == 0)
+            return;
+        float foliageDepth = GuideDepth(guide);
+        if (depth + 0.25 * PixelFootprint(foliageDepth) < foliageDepth)
+            return;
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+        if (!ditheredCoverage || !InteriorHole(p, owner, foliageDepth))
+        {
+            uint coverage = ReadCoverage(_FoliageCoverage[cell], CoverageShift(id, stride));
+            if (coverage <= 1u || coverage == kCoverageInvalid)
+                return;
+            edgeCoverage = (float)coverage / kCoverageFull;
+        }
+#else
+        if (!InteriorHole(p, owner, foliageDepth))
+            return;
+#endif
+        depth = foliageDepth;
+    }
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+    else if (guide.x == owner && DepthWeight(GuideDepth(guide), depth, 4.0) > 0.0)
+    {
+        uint coverage = ReadCoverage(_FoliageCoverage[cell], CoverageShift(id, stride));
+        if (coverage != kCoverageInvalid && (!ditheredCoverage || (coverage < kCoverageFull && !InteriorHole(p, owner, depth))))
+            edgeCoverage = (float)coverage / kCoverageFull;
+    }
+#endif
+
+    float2 grid = GRRPScreenGridCoord((float2)id, _FoliageSize.xy, stride);
+    int2 base = (int2)floor(grid);
+    float2 f = frac(grid);
+    float4 foliage = 0.0, background = 0.0;
+    float total = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        int2 offset = int2(i & 1, i >> 1);
+        float2 weight = lerp(1.0 - f, f, (float2)offset);
+        GatherSpatial(base + offset, owner, depth, 2.0 * weight.x * weight.y, foliage, background, total);
+    }
+    if (_FoliageSettings.z > 0.0)
+    {
+        int radius = max(1, (int)round(_FoliageSettings.z / stride));
+        [unroll]
+        for (uint i = 0; i < 2; i++)
+        {
+            // The nearest ring also mixes opposing phases of the fixed Bayer pattern.
+            int2 offset = kFoliageAxes[i];
+            GatherSpatial(cell + offset, owner, depth, 0.5, foliage, background, total);
+            GatherSpatial(cell - offset, owner, depth, 0.5, foliage, background, total);
+            if (radius > 1)
+            {
+                GatherSpatial(cell + offset * radius, owner, depth, 0.25, foliage, background, total);
+                GatherSpatial(cell - offset * radius, owner, depth, 0.25, foliage, background, total);
+            }
+        }
+    }
+    if (total <= 0.04)
+        return;
+
+    foliage /= total;
+#if defined(GRRP_FOLIAGE_EDGE_HISTORY)
+    if (edgeCoverage >= 0.0 && foliage.a > 1e-4)
+        foliage = float4(foliage.rgb * (edgeCoverage / foliage.a), edgeCoverage);
+#endif
+    float4 source = _FoliageOutput[p];
+    float3 color = source.rgb;
+    if (!voxel)
+        color = foliage.rgb + (1.0 - saturate(foliage.a)) * source.rgb;
+    else if (filterCoverage && background.a > 0.04)
+        color = foliage.rgb + (1.0 - saturate(foliage.a)) * (background.rgb / background.a);
+    else if (foliage.a > 1e-4)
+        color = foliage.rgb / foliage.a;
+    _FoliageOutput[p] = float4(lerp(source.rgb, color, _FoliageSettings.w), source.a);
+}

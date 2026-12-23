@@ -1,0 +1,57 @@
+#pragma kernel ComposePages
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/DistanceFieldTrace.hlsl"
+
+struct SdfPageRequest
+{
+    float3 min;
+    uint page, first, count;
+    float cell;
+    uint hasPrevious;
+};
+
+StructuredBuffer<SdfPageRequest> _SdfPageRequests;
+StructuredBuffer<uint> _SdfPageLeaves;
+RWStructuredBuffer<uint> _SdfVoxelsOut;
+
+[numthreads(SDF_PAGE_SIZE, SDF_PAGE_SIZE, SDF_PAGE_SIZE)]
+void ComposePages(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID)
+{
+    SdfPageRequest request = _SdfPageRequests[group.x];
+    float3 p = request.min + (id + 0.5) * request.cell;
+    float distance = 2.0 * request.cell;
+    uint owner = SDF_OWNER_MASK;
+    uint voxel = SdfVoxelIndex(request.page, id);
+    if (request.hasPrevious != 0u)
+    {
+        uint packed = _SdfVoxelsOut[voxel];
+        distance *= (packed >> 24) / 255.0;
+        owner = packed & SDF_OWNER_MASK;
+    }
+    [loop]
+    for (uint i = 0; i < request.count; i++)
+    {
+        SdfNode node = _SdfNodes[_SdfPageLeaves[request.first + i]];
+        float3 outside = max(0.0, max(node.lo.xyz - p, p - node.hi.xyz));
+        if (dot(outside, outside) >= distance * distance)
+            continue;
+        uint leaf = (uint)node.hi.w;
+        SdfSurface s = _SdfSurfaces[leaf];
+        float3 grid = SdfWorldToGrid(s, p);
+        float3 g = clamp(grid, 0.0, s.size.xyz - 1.0);
+        float sdf = Field(g, s);
+        if (s.geometryTwoSided != 0u)
+            sdf = abs(sdf);
+        float d = (max(0.0, sdf) + length(grid - g)) * s.size.w;
+        if (d < distance)
+        {
+            distance = d;
+            owner = leaf;
+            if (distance <= 0.0)
+                break;
+        }
+    }
+    uint quantized = (uint)round(saturate(distance / (2.0 * request.cell)) * 255.0);
+    _SdfVoxelsOut[voxel] = (quantized << 24) | owner;
+}

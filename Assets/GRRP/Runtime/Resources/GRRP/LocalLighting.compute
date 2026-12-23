@@ -1,0 +1,237 @@
+#pragma kernel LocalDirectLighting
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/LocalLightsRayTraced.hlsl"
+
+#define LOCAL_TILE 8
+#define LOCAL_MAX_TILE_POINTS 128
+#define LOCAL_MAX_TILE_SPOTS 96
+
+Texture2D<float4> _GRRPGBuffer0;
+Texture2D<float4> _GRRPGBuffer1;
+Texture2D<float4> _GRRPGBuffer2;
+Texture2D<float> _GRRPDepth;
+RWTexture2D<float4> _GRRPLocalDirectOut;
+
+struct LocalPointData
+{
+    float4 posRange;
+    float4 colorInvRangeSq;
+};
+
+struct LocalSpotData
+{
+    float4 posRange;
+    float4 colorInvRangeSq;
+    float4 dirSpotScale;
+    float spotOffset;
+};
+
+groupshared uint gsMinDepth;
+groupshared uint gsMaxDepth;
+groupshared uint gsDepthMask;
+groupshared uint gsPointCount;
+groupshared uint gsSpotCount;
+groupshared uint gsRtCount;
+groupshared GRRPTileFrustum gsFrustum;
+groupshared LocalPointData gsPoints[LOCAL_MAX_TILE_POINTS];
+groupshared LocalSpotData gsSpots[LOCAL_MAX_TILE_SPOTS];
+groupshared uint gsRtLights[GRRP_MAX_LIGHTS_PER_TILE];
+
+[numthreads(LOCAL_TILE, LOCAL_TILE, 1)]
+void LocalDirectLighting(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint2 group : SV_GroupID)
+{
+    float3 camRight = UNITY_MATRIX_V[0].xyz;
+    float3 camUp = UNITY_MATRIX_V[1].xyz;
+    float3 camForward = -UNITY_MATRIX_V[2].xyz;
+    bool isOrtho = unity_OrthoParams.w > 0.5;
+
+    if (index == 0u)
+    {
+        gsMinDepth = 0x7F7FFFFFu;
+        gsMaxDepth = 0u;
+        gsDepthMask = 0u;
+        gsPointCount = 0u;
+        gsSpotCount = 0u;
+        gsRtCount = 0u;
+        float2 tileMin = float2(group * LOCAL_TILE) * _GRRPScreenSize.zw;
+        float2 tileMax = min(float2(group * LOCAL_TILE + LOCAL_TILE) * _GRRPScreenSize.zw, 1.0);
+        gsFrustum = GRRPComputeTileFrustum(tileMin, tileMax, camRight, camUp, camForward, isOrtho);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    bool inside = all(id < (uint2)_GRRPScreenSize.xy);
+    float deviceDepth = inside ? _GRRPDepth.Load(int3(id, 0)) : 0.0;
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float3 position = deviceDepth > 0.0 ? GRRPReconstructCameraRelativePosition(uv, deviceDepth) : 0.0;
+    float viewDepth = deviceDepth > 0.0 ? max(dot(position, camForward), 1e-4) : 0.0;
+    if (deviceDepth > 0.0)
+    {
+        InterlockedMin(gsMinDepth, asuint(viewDepth));
+        InterlockedMax(gsMaxDepth, asuint(viewDepth));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint lightCount = (uint)_GRRPLightCounts.x;
+    uint pointEnd = (uint)_GRRPLightCounts.y;
+    uint fastEnd = (uint)_GRRPLightCounts.z;
+    bool localRtActive = _LocalRtParams.x > 0.0;
+    if ((fastEnd > 0u || (localRtActive && fastEnd < lightCount)) && gsMaxDepth > 0u)
+    {
+        float minDepth = asfloat(gsMinDepth);
+        float maxDepth = asfloat(gsMaxDepth);
+        float invDepthRange = 32.0 / max(maxDepth - minDepth, 1e-4);
+        if (deviceDepth > 0.0)
+            InterlockedOr(gsDepthMask, GRRPDepthSliceBit(viewDepth, minDepth, invDepthRange));
+        GroupMemoryBarrierWithGroupSync();
+
+        uint tileDepthMask = gsDepthMask;
+        GRRPTileFrustum frustum = gsFrustum;
+
+        for (uint p = index; p < pointEnd; p += LOCAL_TILE * LOCAL_TILE)
+        {
+            GRRPPunctualLight light = _GRRPPunctualLights[p];
+            if (!GRRPTestLightTile(light, frustum, camRight, camUp, camForward, isOrtho, minDepth, maxDepth, invDepthRange, tileDepthMask))
+                continue;
+            uint slot;
+            InterlockedAdd(gsPointCount, 1u, slot);
+            if (slot < LOCAL_MAX_TILE_POINTS)
+            {
+                LocalPointData d;
+                d.posRange = float4(light.position, light.range);
+                d.colorInvRangeSq = float4(light.color, light.invRangeSquared);
+                gsPoints[slot] = d;
+            }
+        }
+
+        for (uint s = pointEnd + index; s < fastEnd; s += LOCAL_TILE * LOCAL_TILE)
+        {
+            GRRPPunctualLight light = _GRRPPunctualLights[s];
+            if (!GRRPTestLightTile(light, frustum, camRight, camUp, camForward, isOrtho, minDepth, maxDepth, invDepthRange, tileDepthMask))
+                continue;
+            uint slot;
+            InterlockedAdd(gsSpotCount, 1u, slot);
+            if (slot < LOCAL_MAX_TILE_SPOTS)
+            {
+                LocalSpotData d;
+                d.posRange = float4(light.position, light.range);
+                d.colorInvRangeSq = float4(light.color, light.invRangeSquared);
+                d.dirSpotScale = float4(light.direction, light.spotScale);
+                d.spotOffset = light.spotOffset;
+                gsSpots[slot] = d;
+            }
+        }
+
+        if (localRtActive)
+        {
+            for (uint r = fastEnd + index; r < lightCount; r += LOCAL_TILE * LOCAL_TILE)
+            {
+                GRRPPunctualLight light = _GRRPPunctualLights[r];
+                if ((light.flags & GRRP_LIGHT_RT_MASK) == 0u)
+                    continue;
+                if (!GRRPTestLightTile(light, frustum, camRight, camUp, camForward, isOrtho, minDepth, maxDepth, invDepthRange, tileDepthMask))
+                    continue;
+                uint slot;
+                InterlockedAdd(gsRtCount, 1u, slot);
+                if (slot < GRRP_MAX_LIGHTS_PER_TILE)
+                    gsRtLights[slot] = r;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!inside)
+        return;
+
+    uint pointCount = min(gsPointCount, (uint)LOCAL_MAX_TILE_POINTS);
+    uint spotCount = min(gsSpotCount, (uint)LOCAL_MAX_TILE_SPOTS);
+    uint rtCount = min(gsRtCount, (uint)GRRP_MAX_LIGHTS_PER_TILE);
+    if (deviceDepth <= 0.0 || (pointCount == 0u && spotCount == 0u && rtCount == 0u))
+    {
+        _GRRPLocalDirectOut[id] = 0.0;
+        return;
+    }
+
+    GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0.Load(int3(id, 0)), _GRRPGBuffer1.Load(int3(id, 0)), _GRRPGBuffer2.Load(int3(id, 0)));
+    if (g.shadingModel == GRRP_SHADING_NONE || g.shadingModel == GRRP_SHADING_UNLIT)
+    {
+        _GRRPLocalDirectOut[id] = 0.0;
+        return;
+    }
+
+    float3 positionWS = position + _GRRPCameraOrigin;
+    float posLenSq = dot(position, position);
+    float3 V = posLenSq > 1e-8 ? -position * rsqrt(posLenSq) : float3(0.0, 0.0, 1.0);
+    float3 N = g.normalWS;
+    bool foliage = g.shadingModel == GRRP_SHADING_FOLIAGE;
+    BRDFData brdf = GRRPBRDFData(g.albedo, g.metallic, g.smoothness, g.specular);
+    float3 diffuseOverPi = brdf.diffuse * (1.0 / PI);
+    float NdotV = max(abs(dot(N, V)), 1e-4);
+    float a2 = brdf.roughness * brdf.roughness;
+    float3 color = 0.0;
+
+    [loop]
+    for (uint i = 0u; i < pointCount; i++)
+    {
+        LocalPointData pt = gsPoints[i];
+        float3 delta = pt.posRange.xyz - positionWS;
+        float distSq = dot(delta, delta);
+        if (distSq > pt.posRange.w * pt.posRange.w)
+            continue;
+        float safeDistSq = max(distSq, 1e-6);
+        float3 L = delta * rsqrt(safeDistSq);
+        float NdotL = dot(N, L);
+        if (!foliage && NdotL <= 0.0)
+            continue;
+        float att = GRRPDistanceAttenuation(safeDistSq, pt.colorInvRangeSq.w);
+        if (att <= 1e-6)
+            continue;
+        color += GRRPDirectLightingFast(brdf, diffuseOverPi, NdotV, a2, N, V, L, NdotL, pt.colorInvRangeSq.xyz * att, foliage, g.translucency);
+    }
+
+    [loop]
+    for (uint j = 0u; j < spotCount; j++)
+    {
+        LocalSpotData sp = gsSpots[j];
+        float3 delta = sp.posRange.xyz - positionWS;
+        float distSq = dot(delta, delta);
+        if (distSq > sp.posRange.w * sp.posRange.w)
+            continue;
+        float safeDistSq = max(distSq, 1e-6);
+        float3 L = delta * rsqrt(safeDistSq);
+        float NdotL = dot(N, L);
+        if (!foliage && NdotL <= 0.0)
+            continue;
+        float spot = saturate(dot(-L, sp.dirSpotScale.xyz) * sp.dirSpotScale.w + sp.spotOffset);
+        if (spot <= 0.0)
+            continue;
+        float att = GRRPDistanceAttenuation(safeDistSq, sp.colorInvRangeSq.w) * (spot * spot);
+        if (att <= 1e-6)
+            continue;
+        color += GRRPDirectLightingFast(brdf, diffuseOverPi, NdotV, a2, N, V, L, NdotL, sp.colorInvRangeSq.xyz * att, foliage, g.translucency);
+    }
+
+    if (rtCount > 0u)
+    {
+        float3 rtDiffVis = GRRPSampleLocalRtVisibility(id);
+        float3 rtSpecVis = GRRPSampleLocalRtSpecVisibility(id);
+        if (any(rtDiffVis > 1e-4) || any(rtSpecVis > 1e-4))
+        {
+            float3 rtDiff = 0.0;
+            float3 rtSpec = 0.0;
+            [loop]
+            for (uint k = 0u; k < rtCount; k++)
+            {
+                GRRPPunctualLight light = _GRRPPunctualLights[gsRtLights[k]];
+                float3 lightDiff, lightSpec;
+                GRRPPunctualUnshadowedSplit(light, brdf, positionWS, N, V, g.shadingModel, g.translucency, lightDiff, lightSpec);
+                rtDiff += lightDiff;
+                rtSpec += lightSpec;
+            }
+            color += brdf.diffuse * rtDiff * rtDiffVis + rtSpec * rtSpecVis;
+        }
+    }
+
+    _GRRPLocalDirectOut[id] = float4(color, 1.0);
+}

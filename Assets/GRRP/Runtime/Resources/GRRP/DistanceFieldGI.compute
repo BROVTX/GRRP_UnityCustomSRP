@@ -1,0 +1,820 @@
+#pragma kernel PlaceProbes
+#pragma kernel BuildRadianceCacheUpdates
+#pragma kernel TraceRadianceCache
+#pragma kernel ClearRayCounter
+#pragma kernel PrepareProbeRays
+#pragma kernel BuildRayDispatchArgs
+#pragma kernel TraceScreenProbes
+#pragma kernel FilterAndIntegrateProbes
+#pragma kernel Temporal
+#pragma kernel Atrous
+#pragma kernel UpsampleForRR
+#pragma kernel ClearSurfaceCache
+#pragma kernel ClearIrradianceCache
+#pragma kernel ClearRadianceCache
+#pragma kernel ClearRadianceCacheCounter
+
+#include "Assets/GRRP/ShaderLibrary/GITrace.hlsl"
+
+[numthreads(128, 1, 1)]
+void ClearSurfaceCache(uint id : SV_DispatchThreadID)
+{
+    _GISurfaceCacheWrite[id] = (GISurfaceTexel)0;
+}
+
+[numthreads(128, 1, 1)]
+void ClearIrradianceCache(uint id : SV_DispatchThreadID)
+{
+    _GIIrradianceCache[id] = 0u;
+}
+
+[numthreads(64, 1, 1)]
+void ClearRadianceCache(uint slot : SV_DispatchThreadID)
+{
+    if (slot >= kGIRadCacheCapacity)
+        return;
+    _GIRadianceCacheMeta[slot] = (GIRadCacheProbe)0;
+    uint2 origin = GIRadCacheProbeOrigin(slot);
+    [loop]
+    for (uint y = 0u; y < kGIRadCacheOctRes; y++)
+        [loop]
+        for (uint x = 0u; x < kGIRadCacheOctRes; x++)
+            _GIRadianceCacheAtlasWrite[origin + uint2(x, y)] = 0.0;
+}
+
+[numthreads(1, 1, 1)]
+void ClearRadianceCacheCounter(uint id : SV_DispatchThreadID)
+{
+    _GIRadianceCacheCounter[0] = 0u;
+    _GIRadianceCacheArgs.Store3(0u, uint3(0u, 1u, 1u));
+}
+
+[numthreads(64, 1, 1)]
+void BuildRadianceCacheUpdates(uint slot : SV_DispatchThreadID)
+{
+    GIBuildRadianceCacheUpdates(slot);
+}
+
+[numthreads(8, 8, 1)]
+void PlaceProbes(uint2 id : SV_DispatchThreadID)
+{
+    GIPlaceProbes(id);
+}
+
+[numthreads(64, 1, 1)]
+void TraceRadianceCache(uint3 groupId : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    GITraceRadianceCache(groupId.x, gtid.x);
+}
+
+[numthreads(1, 1, 1)]
+void ClearRayCounter(uint id : SV_DispatchThreadID)
+{
+    _GIRayCounter[0] = 0u;
+}
+
+[numthreads(8, 8, 1)]
+void PrepareProbeRays(uint3 groupId : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    GIPrepareProbeRays(groupId.xy, gtid.xy);
+}
+
+[numthreads(1, 1, 1)]
+void BuildRayDispatchArgs(uint id : SV_DispatchThreadID)
+{
+    uint count = min(_GIRayCounter[0], _GIRayCapacity);
+    _GIRayDispatchArgs.Store3(0u, uint3((count + 63u) >> 6u, 1u, 1u));
+}
+
+[numthreads(64, 1, 1)]
+void TraceScreenProbes(uint id : SV_DispatchThreadID)
+{
+    GITraceScreenProbesCompacted(id);
+}
+
+// Perceptual log-luminance scale: expands dark interior radiance (~0.01-0.1) so variance estimation,
+// history rectification, and edge-stopping remain responsive in low-light areas.
+static const float kGILogScale = 8.0;
+
+float GILuminance(float3 color)
+{
+    return dot(max(color, 0.0), float3(0.2126, 0.7152, 0.0722));
+}
+
+float GILogLuminance(float3 color)
+{
+    return log2(1.0 + GILuminance(color) * kGILogScale);
+}
+
+float GILinearFromLogLuminance(float logLuma)
+{
+    return max(0.0, (exp2(logLuma) - 1.0) / kGILogScale);
+}
+
+// Stage 4: Lumen-style Spatial Octahedral Probe Filtering (4-neighbor cross, parallax-aware)
+// + L0/L1 SH Integration. Packs 2x2 probes per [numthreads(8, 8, 1)] group for 100% warp occupancy.
+groupshared float4 s_FiltGuide[4];
+groupshared float3 s_FiltNormal[4];
+groupshared float s_FiltTolerance[4];
+groupshared uint s_FiltValid[4];
+groupshared float3 s_IntRad[4][16];
+groupshared float s_IntDist[4][16];
+groupshared float3 s_IntDir[16];
+groupshared float s_IntSolidW[16];
+
+[numthreads(8, 8, 1)]
+void FilterAndIntegrateProbes(uint3 groupId : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint width = (uint)_GISize.x;
+    uint height = (uint)_GISize.y;
+    uint2 localProbe = gtid.xy >> 2u;
+    uint2 octCell = gtid.xy & 3u;
+    uint localIdx = localProbe.y * 2u + localProbe.x;
+    uint flatCell = octCell.y * kGIProbeOctRes + octCell.x;
+    uint2 probeId = groupId.xy * 2u + localProbe;
+    bool inBounds = probeId.x < width && probeId.y < 2u * height;
+    bool foliage = probeId.y >= height;
+    int2 layer = GILayerOffset(foliage);
+    int2 cell = (int2)probeId - layer;
+
+    if (flatCell == 0u)
+    {
+        s_FiltValid[localIdx] = 0u;
+        if (inBounds)
+        {
+            float4 guide = _GIGuide[probeId];
+            s_FiltGuide[localIdx] = guide;
+            if (guide.w > 0.0)
+            {
+                s_FiltValid[localIdx] = 1u;
+                s_FiltNormal[localIdx] = GRRPUnpackScreenNormal(guide.w);
+                s_FiltTolerance[localIdx] = GIPixelFootprint(guide.xyz) * _GIConfig.x * 0.85;
+            }
+        }
+    }
+    if (localIdx == 0u)
+    {
+        float2 cellUV = (float2(octCell) + 0.5) / (float)kGIProbeOctRes;
+        s_IntDir[flatCell] = GIOctDecode(cellUV);
+        s_IntSolidW[flatCell] = GIOctSolidAngleWeight(cellUV);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 filteredRad = 0.0;
+    float filteredDist = -1.0;
+
+    if (inBounds && s_FiltValid[localIdx] != 0u)
+    {
+        uint2 octCoord = probeId * kGIProbeOctRes + octCell;
+        float3 cellDir = s_IntDir[flatCell];
+        float3 probeNormal = s_FiltNormal[localIdx];
+        float4 probeGuide = s_FiltGuide[localIdx];
+        float probeTol = s_FiltTolerance[localIdx];
+        float4 centerOct = _GIOctInput[octCoord];
+        bool centerValid = all(isfinite(centerOct)) && centerOct.a >= 0.0;
+        centerOct.rgb = centerValid ? GISanitizeRadiance(centerOct.rgb) : 0.0;
+        filteredRad = centerOct.rgb;
+        filteredDist = centerOct.a;
+
+        bool activeCell = foliage || dot(cellDir, probeNormal) >= -0.22;
+        if (activeCell)
+        {
+            const int2 crossOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+            float3 neighborRadSum = 0.0;
+            float neighborDistSum = 0.0;
+            float neighborWeightSum = 0.0;
+            [unroll]
+            for (int k = 0; k < 4; k++)
+            {
+                int2 nCell = cell + crossOffsets[k];
+                if (any(nCell < 0) || any(nCell >= int2((int)width, (int)height))) continue;
+                int2 nProbe = nCell + layer;
+                float4 nGuide = _GIGuide[nProbe];
+                float geomW = GRRPScreenGeometryWeight(probeNormal, probeGuide.xyz, nGuide, probeTol, foliage);
+                if (geomW <= 0.0) continue;
+
+                float4 nOct = _GIOctInput[(uint2)nProbe * kGIProbeOctRes + octCell];
+                if (!all(isfinite(nOct)) || nOct.a < 0.0) continue;
+                nOct.rgb = GISanitizeRadiance(nOct.rgb);
+
+                float hitDist = max(nOct.a, 0.05);
+                float3 hitRelPos = nGuide.xyz + cellDir * hitDist;
+                float3 toHit = hitRelPos - probeGuide.xyz;
+                float toHitLenSq = dot(toHit, toHit);
+                float parallaxW = 1.0;
+                if (toHitLenSq > 1e-4)
+                {
+                    float cosShift = dot(toHit * rsqrt(toHitLenSq), cellDir);
+                    parallaxW = saturate((cosShift - 0.65) / 0.30);
+                }
+                float w = geomW * parallaxW;
+                if (w > 0.0)
+                {
+                    neighborRadSum += nOct.rgb * w;
+                    neighborDistSum += hitDist * w;
+                    neighborWeightSum += w;
+                }
+            }
+
+            if (neighborWeightSum > 0.25)
+            {
+                float3 nMean = neighborRadSum / neighborWeightSum;
+                if (centerValid)
+                {
+                    float cLuma = GILuminance(centerOct.rgb);
+                    float nLuma = GILuminance(nMean);
+                    float maxLuma = max(nLuma * 3.5 + 0.05, 0.10);
+                    float3 clampedCenter = cLuma > maxLuma ? centerOct.rgb * (maxLuma / max(cLuma, 1e-5)) : centerOct.rgb;
+                    float centerW = 2.0;
+                    filteredRad = (clampedCenter * centerW + neighborRadSum) / (centerW + neighborWeightSum);
+                    filteredDist = (centerOct.a * centerW + neighborDistSum) / (centerW + neighborWeightSum);
+                }
+                else
+                {
+                    // Cold-start untraced cell filled cleanly from geometry-matching neighbors.
+                    filteredRad = nMean;
+                    filteredDist = neighborDistSum / neighborWeightSum;
+                }
+            }
+        }
+        _GIOctOutput[octCoord] = float4(filteredRad, filteredDist);
+    }
+    else if (inBounds)
+    {
+        _GIOctOutput[probeId * kGIProbeOctRes + octCell] = float4(0.0, 0.0, 0.0, -1.0);
+    }
+
+    s_IntRad[localIdx][flatCell] = filteredRad;
+    s_IntDist[localIdx][flatCell] = filteredDist;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (inBounds && flatCell == 0u)
+    {
+        if (s_FiltValid[localIdx] == 0u)
+        {
+            _GIOutput[probeId] = 0.0;
+            _GISHOutput[probeId] = 0.0;
+            return;
+        }
+        float3 radAcc = 0.0;
+        float nearAcc = 0.0;
+        float weightAcc = 0.0;
+        float3 dirAcc = 0.0;
+        float lumaWeightAcc = 0.0;
+        float3 n = s_FiltNormal[localIdx];
+
+        [unroll]
+        for (uint i = 0u; i < 16u; i++)
+        {
+            float dist = s_IntDist[localIdx][i];
+            if (dist < 0.0) continue;
+            float3 d = s_IntDir[i];
+            float cosW = foliage ? abs(dot(d, n)) : max(0.0, dot(d, n));
+            if (cosW <= 1e-4) continue;
+            float w = s_IntSolidW[i] * cosW;
+            float3 rad = s_IntRad[localIdx][i];
+            float nearHit = saturate(1.0 - dist / 0.8);
+            radAcc += rad * w;
+            nearAcc += nearHit * w;
+            weightAcc += w;
+
+            float lumaW = w * (GILuminance(rad) + 1e-4);
+            dirAcc += d * lumaW;
+            lumaWeightAcc += lumaW;
+        }
+
+        float invW = weightAcc > 1e-5 ? rcp(weightAcc) : 0.0;
+        float3 L0 = radAcc * invW;
+        float nearAvg = nearAcc * invW;
+        float3 L1Dir = lumaWeightAcc > 1e-5 ? (dirAcc / lumaWeightAcc) : (n * 0.5);
+
+        _GIOutput[probeId] = float4(L0, nearAvg);
+        _GISHOutput[probeId] = float4(L1Dir, 1.0);
+        if (_GIRayMissBrightness >= 0.0)
+            _GIMomentsOutput[probeId] = float4(L0, 0.0);
+    }
+}
+
+// Fallback when no history passes the strict geometry test: x is the tolerance multiplier (1
+// disables it), y the history length kept, in frames.
+float4 _GIRelaxedHistory;
+float4 _GIVoxelJitterDelta;
+
+void GatherDynamicHistory(int2 grid, int2 layer, float3 n, float3 position, float tolerance,
+                          float2 previousPixel, inout float3 radiance, inout float3 shDir, inout float4 moments, inout float total)
+{
+    if (any(grid < 0) || any(grid >= (int2)_GISize.xy)) return;
+    int2 p = grid + layer;
+    float4 guide = _GIOldGuide[p];
+    if (guide.w <= 0.0) return;
+    float geometry = GRRPDynamicHistoryGeometry(n, position, guide, tolerance);
+    float weight = geometry * GRRPScreenHistorySpatial(grid, guide.w, previousPixel, _GIConfig.x);
+    if (weight <= 0.0) return;
+    float4 statistics = _GIOldMoments[p];
+    if (statistics.y < 1.0) return;
+    radiance += _GIPrevious[p].rgb * weight;
+    shDir += _GISHPrevious[p].xyz * weight;
+    moments += statistics * weight;
+    total += weight;
+}
+
+void GatherHistory(int2 grid, int2 layer, float3 n, float3 position, float tolerance,
+                   bool foliage, float2 previousPixel, bool extrapolate,
+                   inout float3 radiance, inout float3 shDir, inout float4 moments, inout float total)
+{
+    if (any(grid < 0) || any(grid >= (int2)_GISize.xy)) return;
+    int2 p = grid + layer;
+    float4 guide = _GIOldGuide[p];
+    if (guide.w <= 0.0) return;
+    if (extrapolate)
+    {
+        float3 delta = guide.xyz - position;
+        if (dot(delta, delta) >= tolerance * tolerance) return;
+    }
+    float geometry = GRRPScreenHistoryGeometry(n, position, guide, tolerance, foliage);
+    float weight = geometry * GRRPScreenHistorySpatial(grid, guide.w, previousPixel, _GIConfig.x);
+    if (weight <= 0.0) return;
+    float4 statistics = _GIOldMoments[p];
+    if (statistics.y < 1.0) return;
+    radiance += _GIPrevious[p].rgb * weight;
+    shDir += _GISHPrevious[p].xyz * weight;
+    moments += statistics * weight;
+    total += weight;
+}
+
+float3 FilterCurrentProbe(int2 grid, int2 layer, float4 guide, float3 n, bool foliage,
+                          float tolerance, float3 current, float historyFrames)
+{
+    float3 sum = 0.0;
+    float total = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            if (x == 0 && y == 0) continue;
+            int2 p = grid + int2(x, y);
+            if (any(p < 0) || any(p >= (int2)_GISize.xy)) continue;
+            p += layer;
+            float weight = GRRPScreenGeometryWeight(n, guide.xyz, _GIGuide[p], tolerance, foliage);
+            if (weight <= 0.0) continue;
+            float kernel = (x == 0 || y == 0) ? 1.0 : 0.5;
+            weight *= kernel;
+            sum += weight * _GIInput[p].rgb;
+            total += weight;
+        }
+    if (total < 1.5)
+        return current;
+
+    float3 neighborMean = sum / total;
+    float neighborLuma = GILuminance(neighborMean);
+    float currentLuma = GILuminance(current);
+
+    float maxLuma = max(neighborLuma * 2.5 + 0.03, 0.06);
+    if (currentLuma > maxLuma)
+        current *= maxLuma / max(currentLuma, 1e-5);
+
+    float coldStart = saturate((4.0 - historyFrames) / 4.0);
+    float support = saturate((total - 1.5) / 2.5);
+    float blend = lerp(foliage ? 0.08 : 0.15, foliage ? 0.35 : 0.50, coldStart) * support;
+    return lerp(current, neighborMean, blend);
+}
+
+float3 RectifyHistory(int2 grid, int2 layer, float4 guide, float3 n, bool foliage,
+                      float tolerance, float3 history, float variance)
+{
+    float mean = 0, moment = 0, count = 0;
+    float3 neighborhood = 0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 p = grid + int2(x, y);
+            if (any(p < 0) || any(p >= (int2)_GISize.xy)) continue;
+            p += layer;
+            float weight = GRRPScreenGeometryWeight(n, guide.xyz, _GIGuide[p], tolerance, foliage);
+            float3 radiance = _GIInput[p].rgb;
+            float value = GILogLuminance(radiance);
+            neighborhood += weight * radiance;
+            mean += weight * value;
+            moment += weight * value * value;
+            count += weight;
+        }
+    if (count < 2.5) return history;
+
+    mean /= count;
+    float localVariance = max(0.0, moment / count - mean * mean);
+    float radius = 0.55 + 2.5 * sqrt(max(localVariance, variance));
+    mean = GILogLuminance(neighborhood / count);
+    float oldValue = GILogLuminance(history);
+    float corrected = clamp(oldValue, mean - radius, mean + radius);
+    if (corrected == oldValue) return history;
+    float strength = _GIHistory.w * saturate((count - 2.5) / 2.5) * (foliage ? 0.45 : 1.0);
+    float3 chroma = oldValue > 1e-5 ? history : neighborhood / count;
+    float luminance = GILinearFromLogLuminance(corrected);
+    float3 constrained = chroma * (luminance / max(GILinearFromLogLuminance(GILogLuminance(chroma)), 1e-5));
+    return lerp(history, constrained, strength);
+}
+
+float3 ResolveRayMisses(int2 cell, int2 layer, float4 guide, bool foliage, float3 radiance)
+{
+    if (_GIRayMissBrightness < 0.0) return radiance;
+    float4 hits = _GIMomentsOutput[cell + layer];
+    if (hits.a <= 0.0) return radiance;
+
+    const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    float3 n = GRRPUnpackScreenNormal(guide.w);
+    float tolerance = GIPixelFootprint(guide.xyz) * max(_GIConfig.x, 2.0);
+    float3 sum = 0.0;
+    float total = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        int2 grid = cell + offsets[i];
+        if (any(grid < 0) || any(grid >= (int2)_GISize.xy)) continue;
+        int2 p = grid + layer;
+        float weight = GRRPScreenHistoryGeometry(n, guide.xyz, _GIGuide[p], tolerance, foliage);
+        if (weight <= 0.0) continue;
+        sum += weight * _GIInput[p].rgb;
+        total += weight;
+    }
+    if (total <= 0.0) return radiance;
+    return hits.rgb + sum * (hits.a * _GIRayMissBrightness / total);
+}
+
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GISize.x || id.y >= 2u * (uint)_GISize.y) return;
+    float4 guide = _GIGuide[id];
+    if (guide.w <= 0)
+    {
+        _GIOutput[id] = 0;
+        _GISHOutput[id] = 0;
+        _GIMomentsOutput[id] = 0;
+        return;
+    }
+
+    bool foliage = id.y >= (uint)_GISize.y;
+    int2 layer = GILayerOffset(foliage);
+    int2 cell = (int2)id - layer;
+    float4 sample = _GIInput[id];
+    float3 currentSH = _GISHInput[id].xyz;
+    float3 current = ResolveRayMisses(cell, layer, guide, foliage, sample.rgb);
+    float3 result = current;
+    float3 resultSH = currentSH;
+    float4 statistics = float4(0.0, 1.0, sample.a, sample.a * sample.a);
+    uint2 sourcePixel = GISourcePixel(cell, guide.w);
+    float surfaceMarker = _GRRPGBuffer1[sourcePixel].a;
+    bool dynamicSurface = !foliage && surfaceMarker <= 0.1;
+    float3 probeNormal = GRRPUnpackScreenNormal(guide.w);
+    float tolerance = GIPixelFootprint(guide.xyz) * max(_GIConfig.x, 2.0);
+    float historyWeight = 0.0;
+    float historyFrames = 0.0;
+    if (_GIHistory.z > 0)
+    {
+        uint2 pixel = sourcePixel;
+        float2 jitterDelta = _GIHistory.xy;
+        if (any(_GIVoxelJitterDelta.xy != 0.0) && abs(surfaceMarker - GRRP_VOXEL_GBUFFER_MARKER) < 0.1)
+            jitterDelta += _GIVoxelJitterDelta.xy;
+        float2 prev = GRRPReprojectScreenPixel(pixel, _GRRPVelocity[pixel], jitterDelta);
+        float2 previousPixel = prev * _GRRPScreenSize.xy - 0.5;
+        float2 outside = max(max(-prev, prev - 1.0), 0.0) * _GRRPScreenSize.xy;
+        float overshoot = max(outside.x, outside.y);
+        float edgeConfidence = saturate(1.0 - overshoot / (0.5 * _GIConfig.x));
+        bool extrapolate = overshoot > 0.0;
+        if (all(isfinite(previousPixel)) && edgeConfidence > 0.0)
+        {
+            float3 n = probeNormal;
+            float3 position = guide.xyz + _GICameraDelta;
+            float3 history = 0;
+            float3 historySH = 0;
+            float4 past = 0;
+            float total = 0;
+            {
+                int2 center = clamp((int2)floor((previousPixel + 0.5) / _GIConfig.x), 0, (int2)_GISize.xy - 1);
+                float3 recovered = 0;
+                float3 recoveredSH = 0;
+                float4 recoveredPast = 0;
+                float recoveredWeight = 0;
+                [unroll]
+                for (int y = -1; y <= 1; y++)
+                    [unroll]
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        GatherHistory(center + int2(x, y), layer, n, position, tolerance, foliage,
+                            previousPixel, extrapolate, recovered, recoveredSH, recoveredPast, recoveredWeight);
+                    }
+                if (recoveredWeight > 1e-5)
+                {
+                    history = recovered;
+                    historySH = recoveredSH;
+                    past = recoveredPast;
+                    total = recoveredWeight;
+                }
+                else if (dynamicSurface && !extrapolate)
+                {
+                    [unroll]
+                    for (int y = -1; y <= 1; y++)
+                        [unroll]
+                        for (int x = -1; x <= 1; x++)
+                        {
+                            GatherDynamicHistory(center + int2(x, y), layer, n, position, tolerance,
+                                previousPixel, recovered, recoveredSH, recoveredPast, recoveredWeight);
+                        }
+                    if (recoveredWeight > 1e-5)
+                    {
+                        history = recovered;
+                        historySH = recoveredSH;
+                        past = recoveredPast;
+                        past.y = min(past.y / recoveredWeight, 20.0) * recoveredWeight;
+                        total = recoveredWeight;
+                    }
+                }
+                else if (!extrapolate && _GIRelaxedHistory.x > 1.0)
+                {
+                    [unroll]
+                    for (int y = -1; y <= 1; y++)
+                        [unroll]
+                        for (int x = -1; x <= 1; x++)
+                        {
+                            GatherHistory(center + int2(x, y), layer, n, position, tolerance * _GIRelaxedHistory.x, foliage,
+                                previousPixel, false, recovered, recoveredSH, recoveredPast, recoveredWeight);
+                        }
+                    if (recoveredWeight > 1e-5)
+                    {
+                        history = recovered;
+                        historySH = recoveredSH;
+                        past = recoveredPast;
+                        past.y = min(past.y / recoveredWeight, _GIRelaxedHistory.y) * recoveredWeight;
+                        total = recoveredWeight;
+                    }
+                }
+            }
+            if (total > 1e-5)
+            {
+                history /= total;
+                historySH /= total;
+                past /= total;
+                historyFrames = past.y;
+                current = FilterCurrentProbe(cell, layer, guide, n, foliage, tolerance, current, historyFrames);
+                float oldValue = GILogLuminance(history);
+                if (_GIHistory.w > 0.0 && past.y >= 4.0)
+                    history = RectifyHistory(cell, layer, guide, n, foliage, tolerance, history, past.x);
+
+                statistics.y = min(past.y + 1.0, 128.0);
+                float maxWeight = _GIHistory.z;
+                if (extrapolate)
+                {
+                    maxWeight *= edgeConfidence;
+                    statistics.y = min(statistics.y, rcp(1.0 - maxWeight));
+                }
+                historyWeight = min(maxWeight, 1.0 - rcp(statistics.y));
+                result = lerp(current, history, historyWeight);
+                resultSH = lerp(currentSH, historySH, historyWeight);
+                float delta = GILogLuminance(current) - oldValue;
+                statistics.x = lerp(delta * delta, past.x, historyWeight);
+                statistics.zw = lerp(statistics.zw, past.zw, historyWeight);
+            }
+        }
+    }
+    if (historyWeight <= 0.0)
+    {
+        current = FilterCurrentProbe(cell, layer, guide, probeNormal, foliage, tolerance, current, 0.0);
+        result = current;
+    }
+
+    float warmLimit = dynamicSurface ? 6.0 : 4.0;
+    if (statistics.y < warmLimit)
+    {
+        float3 cached;
+        if (TryGIIrradianceCache(guide.xyz + _GRRPCameraOrigin, guide.xyz, probeNormal, foliage, cached))
+        {
+            cached = GISanitizeRadiance(cached);
+            // Prevent coarse irradiance cache cells from brightening dark disoccluded surfaces.
+            float resLuma = GILuminance(result);
+            float cacheLuma = GILuminance(cached);
+            float maxWarmLuma = max(resLuma * 2.0 + 0.02, 0.04);
+            if (cacheLuma > maxWarmLuma)
+                cached *= maxWarmLuma / max(cacheLuma, 1e-5);
+            float warm = saturate(1.0 - (statistics.y - 1.0) / max(1.0, warmLimit - 1.0)) * (dynamicSurface ? 0.65 : 0.45);
+            result = lerp(result, cached, warm);
+            statistics.y = max(statistics.y, dynamicSurface ? 3.0 : 2.0);
+        }
+    }
+    _GIOutput[id] = float4(result, historyWeight);
+    _GISHOutput[id] = float4(resultSH, 1.0);
+    _GIMomentsOutput[id] = statistics;
+    if (statistics.y >= (dynamicSurface ? 6.0 : 4.0))
+        WriteGIIrradianceCache(guide.xyz + _GRRPCameraOrigin, guide.xyz, probeNormal, foliage, result);
+}
+
+bool ForegroundBetweenProbes(uint2 a, uint2 b)
+{
+    float2 midpoint = (a + b) * 0.5 + 0.5;
+    uint2 pixel = (uint2)midpoint;
+    float observed = _GRRPDepth[pixel];
+    float za = _GRRPDepth[a], zb = _GRRPDepth[b];
+    float expected = (za + zb) * 0.5;
+    float depthSlope = abs(za - zb) / max(length((float2)b - a), 1.0);
+    if (observed <= expected + max(1e-6, depthSlope))
+        return false;
+    float2 uv = midpoint * _GRRPScreenSize.zw;
+    float3 x = GRRPReconstructCameraRelativePosition(uv, observed);
+    float3 y = GRRPReconstructCameraRelativePosition(uv, expected);
+    float thickness = max(0.025, GIPixelFootprint(x) * 3.0);
+    return dot(x - y, x - y) > thickness * thickness;
+}
+
+[numthreads(8, 8, 1)]
+void Atrous(uint2 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GISize.x || id.y >= 2u * (uint)_GISize.y) return;
+    float4 center = _GIGuide[id];
+    if (center.w <= 0)
+    {
+        _GIOutput[id] = 0;
+        _GISHOutput[id] = 0;
+        return;
+    }
+    bool foliage = id.y >= (uint)_GISize.y;
+    int2 layer = GILayerOffset(foliage);
+    int2 grid = (int2)id - layer;
+    uint2 source = GISourcePixel((uint2)grid, center.w);
+    bool dynamicSurface = !foliage && _GRRPGBuffer1[source].a <= 0.1;
+    float3 n = GRRPUnpackScreenNormal(center.w);
+    float tolerance = GIPixelFootprint(center.xyz) * max(_GIConfig.x, 2.0) * (0.75 + 0.22 * _GIAtrousStep);
+    float4 value = _GIInput[id];
+    float4 shValue = _GISHInput[id];
+    float4 stats = _GIMoments[id];
+    float uncertainty = stats.x / max(1.0, stats.y * 0.35);
+    float centerLuma = GILogLuminance(value.rgb);
+    float3 sum = 0.0;
+    float3 shSum = 0.0;
+    float total = 0.0;
+    float2 sides = float2(grid >= _GIAtrousStep) + float2(grid + _GIAtrousStep < (int2)_GISize.xy);
+    float support = 2.0 * (sides.x + sides.y) + sides.x * sides.y;
+    bool clipped = support < 12.0;
+    float coldStart = saturate((4.0 - stats.y) / 3.0);
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            if (x == 0 && y == 0) continue;
+            int2 cell = grid + int2(x, y) * _GIAtrousStep;
+            if (any(cell < 0) || any(cell >= (int2)_GISize.xy)) continue;
+            float kernelWeight = x == 0 || y == 0 ? 2.0 : 1.0;
+            int2 p = cell + layer;
+            float4 guide = _GIGuide[p];
+            float weight = dynamicSurface ? GRRPDynamicGeometryWeight(n, center.xyz, guide, tolerance)
+                : GRRPScreenGeometryWeight(n, center.xyz, guide, tolerance, foliage);
+            if (weight <= 0.0) continue;
+            if (!foliage && (_GIAtrousStep >= 2 || (clipped && coldStart > 0.0)))
+            {
+                uint2 target = GISourcePixel((uint2)cell, guide.w);
+                if (ForegroundBetweenProbes(source, target))
+                    continue;
+            }
+            float3 radiance = _GIInput[p].rgb;
+            float4 neighbor = _GIMoments[p];
+            float sigma = sqrt(max(uncertainty, neighbor.x / max(1.0, neighbor.y * 0.35)));
+            float confidence = saturate((min(stats.y, neighbor.y) - 2.0) / 6.0);
+            float range = (foliage ? 0.90 : dynamicSurface ? 0.75 : 0.55) + 3.0 * sigma;
+            float difference = abs(centerLuma - GILogLuminance(radiance)) / range;
+            float contactVariance = max(stats.w - stats.z * stats.z, neighbor.w - neighbor.z * neighbor.z);
+            float contactRange = 0.18 + 1.5 * sqrt(max(0.0, contactVariance) / max(1.0, min(stats.y, neighbor.y)));
+            float contactDifference = abs(stats.z - neighbor.z) / contactRange;
+            float contactWeight = foliage ? 1.0 : lerp(1.0, exp2(-contactDifference * contactDifference), confidence);
+            weight *= kernelWeight * lerp(1.0, exp2(-difference * difference), confidence) * contactWeight;
+            sum += weight * radiance;
+            shSum += weight * _GISHInput[p].xyz;
+            total += weight;
+        }
+    float noiseFactor = saturate(sqrt(uncertainty) * 1.5);
+    float baseCenter = lerp(4.0, 2.0, noiseFactor);
+    float centerWeight = support > 0.0 ? lerp(baseCenter, support / 3.0, coldStart) : baseCenter;
+    float invDenom = rcp(total + centerWeight);
+    _GIOutput[id] = float4((sum + centerWeight * value.rgb) * invDenom, value.a);
+    _GISHOutput[id] = float4((shSum + centerWeight * shValue.xyz) * invDenom, shValue.a);
+}
+
+// Full-resolution bilateral + Directional SH upsampling for DLSS Ray Reconstruction.
+// Smoothly interpolates low-resolution (up to 1/16 res) jittered probes to full resolution
+// without temporal lag or blocky tile artifacts.
+[numthreads(8, 8, 1)]
+void UpsampleForRR(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+    float depth = _GRRPDepth.Load(int3(id, 0));
+    if (depth <= 0.0)
+    {
+        _GIOutput[id] = 0.0;
+        return;
+    }
+    float4 g1 = _GRRPGBuffer1.Load(int3(id, 0));
+    uint shading = (uint)round(_GRRPGBuffer2.Load(int3(id, 0)).a * 255.0);
+    if (shading == GRRP_SHADING_NONE || shading == GRRP_SHADING_UNLIT)
+    {
+        _GIOutput[id] = 0.0;
+        return;
+    }
+    bool foliage = shading == GRRP_SHADING_FOLIAGE;
+    bool dynamicSurface = !foliage && g1.a <= 0.1;
+    float3 n = GRRPDecodeNormal(g1.rg);
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float3 relPos = GRRPReconstructCameraRelativePosition(uv, depth);
+    float3 worldPos = relPos + _GRRPCameraOrigin;
+    int2 layer = GILayerOffset(foliage);
+    float stride = max(_GIConfig.x, 1.0);
+    float tolerance = GIPixelFootprint(relPos) * max(stride, 2.0) * 1.15;
+    int2 center = clamp((int2)floor((float2(id) + 0.5) / stride), 0, (int2)_GISize.xy - 1);
+
+    float3 radSum = 0.0;
+    float3 shSum = 0.0;
+    float3 normalSum = 0.0;
+    float totalWeight = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 grid = center + int2(x, y);
+            if (any(grid < 0) || any(grid >= (int2)_GISize.xy))
+                continue;
+            int2 p = grid + layer;
+            float4 guide = _GIGuide[p];
+            if (guide.w <= 0.0)
+                continue;
+            float geomW = dynamicSurface
+                ? GRRPDynamicGeometryWeight(n, relPos, guide, tolerance)
+                : GRRPScreenGeometryWeight(n, relPos, guide, tolerance, foliage);
+            if (geomW <= 0.0)
+                continue;
+            float2 probePixel = float2(GISourcePixel((uint2)grid, guide.w));
+            float2 delta = (probePixel - float2(id)) / stride;
+            float spatialW = exp2(-1.85 * dot(delta, delta));
+            float w = geomW * spatialW;
+            radSum += _GIInput[p].rgb * w;
+            shSum += _GISHInput[p].xyz * w;
+            normalSum += GRRPUnpackScreenNormal(guide.w) * w;
+            totalWeight += w;
+        }
+    }
+
+    if (totalWeight < 0.05)
+    {
+        float3 recRad = 0.0, recSH = 0.0, recNormal = 0.0;
+        float recWeight = 0.0;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int2 grid = center + int2(x, y);
+                if (any(grid < 0) || any(grid >= (int2)_GISize.xy))
+                    continue;
+                int2 p = grid + layer;
+                float4 guide = _GIGuide[p];
+                if (guide.w <= 0.0)
+                    continue;
+                float geomW = dynamicSurface
+                    ? GRRPDynamicHistoryGeometry(n, relPos, guide, tolerance * 1.5)
+                    : GRRPScreenHistoryGeometry(n, relPos, guide, tolerance * 2.0, foliage);
+                if (geomW <= 0.0)
+                    continue;
+                float w = geomW * GRRPScreenHistorySpatial(grid, guide.w, float2(id), stride);
+                recRad += _GIInput[p].rgb * w;
+                recSH += _GISHInput[p].xyz * w;
+                recNormal += GRRPUnpackScreenNormal(guide.w) * w;
+                recWeight += w;
+            }
+        }
+        if (recWeight > 1e-5)
+        {
+            float invW = rcp(recWeight);
+            float3 res = GIApplyDirectionalSH(recRad * invW, recSH * invW, recNormal, n, foliage);
+            _GIOutput[id] = float4(GISanitizeRadiance(res), 1.0);
+            return;
+        }
+        float3 cached;
+        if (totalWeight <= 1e-5 && TryGIIrradianceCache(worldPos, relPos, n, foliage, cached))
+        {
+            _GIOutput[id] = float4(GISanitizeRadiance(cached), 0.0);
+            return;
+        }
+    }
+
+    if (totalWeight > 1e-5)
+    {
+        float invW = rcp(totalWeight);
+        float3 res = GIApplyDirectionalSH(radSum * invW, shSum * invW, normalSum, n, foliage);
+        _GIOutput[id] = float4(GISanitizeRadiance(res), 1.0);
+        return;
+    }
+    _GIOutput[id] = 0.0;
+}

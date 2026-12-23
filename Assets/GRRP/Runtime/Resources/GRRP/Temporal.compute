@@ -1,0 +1,188 @@
+#pragma kernel Resolve
+#pragma kernel PrepareMotion
+#pragma kernel PrepareFrameGen
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+
+Texture2D<float4> _Source;
+Texture2D<float4> _History;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float> _GRRPDepth;
+RWTexture2D<float4> _Output;
+RWTexture2D<float2> _GRRPPreparedVelocity;
+Texture2D<float4> _GRRPFrameGenColorIn;
+RWTexture2D<float4> _GRRPFrameGenColorOut;
+RWTexture2D<float> _GRRPFrameGenDepth;
+RWTexture2D<float2> _GRRPFrameGenMotion;
+float4 _GRRPFrameGenSize;
+float4 _TemporalParams;
+
+float2 SkyVelocity(float2 uv, float depth)
+{
+    float3 position = GRRPReconstructCameraRelativePosition(uv, depth);
+    bool ortho = unity_OrthoParams.w > 0.5;
+    float w = ortho ? 1.0 : 0.0;
+    float3 previous = ortho ? position + (_GRRPCameraOrigin - _GRRPPrevCameraOrigin) : position;
+    // Perspective sky uses camera rotation and ignores translation.
+    float4 currentClip = mul(_GRRPRelativeNonJitteredViewProj, float4(position, w));
+    float4 previousClip = mul(_GRRPRelativePrevViewProj, float4(previous, w));
+    return min(currentClip.w, previousClip.w) > 1e-5 ? GRRPComputeVelocity(currentClip, previousClip) : 0.0;
+}
+
+[numthreads(8, 8, 1)]
+void PrepareMotion(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+
+    float depth = _GRRPDepth[id];
+#if UNITY_REVERSED_Z
+    bool sky = depth <= 0.0;
+#else
+    bool sky = depth >= 1.0;
+#endif
+    float2 velocity = _GRRPVelocity[id];
+    if (sky)
+    {
+        float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+        velocity = SkyVelocity(uv, depth);
+    }
+    _GRRPPreparedVelocity[id] = velocity;
+}
+
+[numthreads(8, 8, 1)]
+void PrepareFrameGen(uint2 id : SV_DispatchThreadID)
+{
+    uint2 dstSize = (uint2)_GRRPFrameGenSize.xy;
+    if (any(id >= dstSize))
+        return;
+    float2 dstUv = (float2(id) + 0.5) * _GRRPFrameGenSize.zw;
+#if UNITY_UV_STARTS_AT_TOP
+    float2 srcUv = float2(dstUv.x, 1.0 - dstUv.y);
+#else
+    float2 srcUv = dstUv;
+#endif
+    int2 srcMax = max(int2(_GRRPScreenSize.xy) - 1, 0);
+    int2 srcId = clamp(int2(srcUv * _GRRPScreenSize.xy), 0, srcMax);
+    float depth = _GRRPDepth[srcId];
+#if UNITY_REVERSED_Z
+    bool sky = depth <= 0.0;
+#else
+    bool sky = depth >= 1.0;
+#endif
+    float2 velocity = _GRRPVelocity[srcId];
+    if (sky)
+        velocity = SkyVelocity(srcUv, depth);
+#if UNITY_UV_STARTS_AT_TOP
+    int2 colorId = int2(id.x, dstSize.y - 1u - id.y);
+#else
+    int2 colorId = int2(id);
+#endif
+    _GRRPFrameGenColorOut[id] = _GRRPFrameGenColorIn.Load(int3(colorId, 0));
+    _GRRPFrameGenDepth[id] = depth;
+    _GRRPFrameGenMotion[id] = float2(-velocity.x, velocity.y);
+}
+
+float3 ToYCoCg(float3 c)
+{
+    return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25)));
+}
+
+float3 FromYCoCg(float3 c)
+{
+    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+float3 Compress(float3 c) { return c / (1.0 + Max3(c.r, c.g, c.b)); }
+float3 Decompress(float3 c) { return c / max(1.0 - Max3(c.r, c.g, c.b), 1e-4); }
+
+float3 SampleHistory(float2 uv)
+{
+    float2 size = _GRRPScreenSize.xy;
+    float2 position = uv * size;
+    float2 center = floor(position - 0.5) + 0.5;
+    float2 f = position - center;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 tc0 = (center - 1.0) / size;
+    float2 tc3 = (center + 2.0) / size;
+    float2 tc12 = (center + w2 / w12) / size;
+    float3 result = 0.0;
+    result += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc0.y), 0).rgb * (w12.x * w0.y);
+    result += _History.SampleLevel(sampler_LinearClamp, float2(tc0.x, tc12.y), 0).rgb * (w0.x * w12.y);
+    result += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc12.y), 0).rgb * (w12.x * w12.y);
+    result += _History.SampleLevel(sampler_LinearClamp, float2(tc3.x, tc12.y), 0).rgb * (w3.x * w12.y);
+    result += _History.SampleLevel(sampler_LinearClamp, float2(tc12.x, tc3.y), 0).rgb * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(result / weight, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void Resolve(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+
+    int2 maxCoord = int2(_GRRPScreenSize.xy) - 1;
+    float3 m1 = 0.0;
+    float3 m2 = 0.0;
+    float3 center = 0.0;
+    float closestDepth = 0.0;
+    int2 closestOffset = 0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 coord = clamp(int2(id) + int2(x, y), 0, maxCoord);
+            float3 c = ToYCoCg(Compress(_Source.Load(int3(coord, 0)).rgb));
+            m1 += c;
+            m2 += c * c;
+            if (x == 0 && y == 0)
+                center = c;
+            float d = _GRRPDepth.Load(int3(coord, 0));
+            if (d > closestDepth)
+            {
+                closestDepth = d;
+                closestOffset = int2(x, y);
+            }
+        }
+    }
+
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float2 velocity = _GRRPVelocity.Load(int3(clamp(int2(id) + closestOffset, 0, maxCoord), 0));
+    if (closestDepth <= 0.0)
+        velocity = SkyVelocity(uv, 0.0);
+
+    float2 historyUV = uv - velocity;
+    float3 current = FromYCoCg(center);
+    bool valid = _TemporalParams.x > 0.5 && all(historyUV > 0.0) && all(historyUV < 1.0);
+    if (!valid)
+    {
+        _Output[id] = float4(Decompress(current), 1.0);
+        return;
+    }
+
+    float3 mean = m1 / 9.0;
+    float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
+    float3 boxMin = mean - sigma * _TemporalParams.w;
+    float3 boxMax = mean + sigma * _TemporalParams.w;
+
+    float3 history = ToYCoCg(Compress(SampleHistory(historyUV)));
+    float3 offset = history - mean;
+    float3 extent = max(boxMax - mean, 1e-5);
+    float3 unit = abs(offset / extent);
+    float maxUnit = Max3(unit.x, unit.y, unit.z);
+    if (maxUnit > 1.0)
+        history = mean + offset / maxUnit;
+
+    float speed = length(velocity * _GRRPScreenSize.xy);
+    float blend = lerp(_TemporalParams.y, _TemporalParams.z, saturate(speed / 16.0));
+    float3 result = lerp(history, center, blend);
+    _Output[id] = float4(Decompress(FromYCoCg(result)), 1.0);
+}

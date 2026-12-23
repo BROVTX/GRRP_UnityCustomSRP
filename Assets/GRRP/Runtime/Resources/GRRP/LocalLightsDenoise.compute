@@ -1,0 +1,511 @@
+#pragma kernel Temporal
+#pragma kernel Filter
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Surface.hlsl"
+#include "Assets/GRRP/ShaderLibrary/LocalLightsRayTraced.hlsl"
+
+Texture2D<float> _GRRPDepth;
+Texture2D<float4> _GRRPGBuffer1, _GRRPGBuffer2;
+Texture2D<float2> _GRRPVelocity;
+Texture2D<float4> _LocalRtRawVisibility;
+Texture2D<float4> _LocalRtRawSpecVisibility;
+Texture2D<float> _LocalRtRawPenumbra;
+Texture2D<float4> _LocalRtRawGuide;
+Texture2D<float4> _LocalRtVisibilityIn;
+Texture2D<float4> _LocalRtSpecVisibilityIn;
+Texture2D<float> _LocalRtPenumbraIn;
+Texture2D<float4> _LocalRtPrevVisibility;
+Texture2D<float4> _LocalRtPrevSpecVisibility;
+Texture2D<float> _LocalRtPrevPenumbra;
+Texture2D<float4> _LocalRtPrevGuide;
+RWTexture2D<float4> _LocalRtVisibilityOut;
+RWTexture2D<float4> _LocalRtSpecVisibilityOut;
+RWTexture2D<float> _LocalRtPenumbraOut;
+RWTexture2D<float4> _LocalRtGuideOut;
+float4 _LocalRtHistory;
+float4 _LocalRtCameraDelta;
+float4 _LocalRtFilterStep;
+
+void GatherHistory(int2 p, float3 n, float3 expected, float tolerance, bool foliage, float spatial,
+    inout float4 sumV, inout float3 sumS, inout float sumP, inout float totalP, inout float total)
+{
+    if (any(p < 0) || any(p >= (int2)_GRRPScreenSize.xy)) return;
+    float4 prevGuide = _LocalRtPrevGuide[p];
+    if (prevGuide.w <= 0.0 || foliage != LocalRtFoliage(prevGuide.w)) return;
+    float geo = GRRPScreenHistoryGeometry(n, expected, prevGuide, tolerance, foliage);
+    float weight = spatial * geo;
+    if (weight <= 0.0) return;
+    float4 prevV = _LocalRtPrevVisibility[p];
+    float3 prevS = _LocalRtPrevSpecVisibility[p].rgb;
+    if (prevV.a <= 0.0 || isnan(prevV.a) || isinf(prevV.a) || !LocalRtIsFinite(prevV.rgb) || !LocalRtIsFinite(prevS)) return;
+    sumV += float4(clamp(prevV.rgb, 0.0, LOCAL_RT_MAX_RATIO), min(prevV.a, LOCAL_RT_MAX_HISTORY)) * weight;
+    sumS += clamp(prevS, 0.0, LOCAL_RT_MAX_RATIO) * weight;
+    float prevP = LocalRtSanitizePenumbra(_LocalRtPrevPenumbra[p]);
+    if (prevP >= 0.0)
+    {
+        sumP += prevP * weight;
+        totalP += weight;
+    }
+    total += weight;
+}
+
+float ComputeBernoulliDiscrepancy(float3 histV, float3 mean, float geoTotal, float geoSq, float clampStrength)
+{
+    if (clampStrength <= 0.0 || geoTotal < 2.0)
+        return 0.0;
+    float nEff = max(1.0, (geoTotal * geoTotal) / max(geoSq, 1e-5));
+    float confidence = clampStrength * saturate((nEff - 2.0) / 3.0);
+    if (confidence <= 0.0)
+        return 0.0;
+    float3 p = saturate(histV);
+    float3 sigma = sqrt(p * (1.0 - p) * rcp(nEff));
+    float k = lerp(3.25, 1.85, saturate(clampStrength));
+    float3 margin = sigma * k + 0.06;
+    float3 diff = abs(histV - mean);
+    float3 excess = saturate((diff - margin) / max(margin, 0.15));
+    return max(excess.r, max(excess.g, excess.b)) * confidence;
+}
+
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy)) return;
+    float depth = _GRRPDepth[id];
+    if (depth <= 0.0)
+    {
+        _LocalRtGuideOut[id] = 0.0;
+        _LocalRtVisibilityOut[id] = float4(0.0, 0.0, 0.0, 0.0);
+        _LocalRtSpecVisibilityOut[id] = float4(0.0, 0.0, 0.0, 0.0);
+        _LocalRtPenumbraOut[id] = -1.0;
+        return;
+    }
+
+    float4 gb1 = _GRRPGBuffer1[id];
+    float4 gb2 = _GRRPGBuffer2[id];
+    uint shadingModel = (uint)round(gb2.a * 255.0);
+    if (shadingModel == GRRP_SHADING_NONE || shadingModel == GRRP_SHADING_UNLIT)
+    {
+        _LocalRtGuideOut[id] = 0.0;
+        _LocalRtVisibilityOut[id] = float4(0.0, 0.0, 0.0, 0.0);
+        _LocalRtSpecVisibilityOut[id] = float4(0.0, 0.0, 0.0, 0.0);
+        _LocalRtPenumbraOut[id] = -1.0;
+        return;
+    }
+
+    float3 relPos = GRRPReconstructCameraRelativePosition((id + 0.5) * _GRRPScreenSize.zw, depth);
+    float3 relative = (_GRRPCameraOrigin + relPos) - _WorldSpaceCameraPos;
+    float3 n = GRRPDecodeNormal(gb1.rg);
+    bool foliage = shadingModel == GRRP_SHADING_FOLIAGE;
+    float4 guide = float4(relative, LocalRtPackGuide(gb1.rg, uint2(0, 0), foliage));
+    _LocalRtGuideOut[id] = guide;
+
+    float footprint = LocalRtFootprint(relative);
+    uint stride = max(1u, (uint)_LocalRtParams.x);
+    float spacing = (float)stride;
+    uint2 cell = id / stride;
+    uint2 phase = GRRPScreenTilePhase(GRRPFrameIndex(), stride);
+    uint2 tracedPixel = min(cell * stride + phase, (uint2)_GRRPScreenSize.xy - 1u);
+    bool isTraced = all(id == tracedPixel);
+
+    float roughness = saturate(1.0 - gb1.b);
+    float3 expected = relative + _LocalRtCameraDelta.xyz;
+    float relLenSq = dot(relative, relative);
+    float expLenSq = dot(expected, expected);
+    float specParallax = 0.0;
+    if (relLenSq > 1e-8 && expLenSq > 1e-8)
+    {
+        float3 vCurr = -relative * rsqrt(relLenSq);
+        float3 vPrev = -expected * rsqrt(expLenSq);
+        float lobeWidth = max(roughness * roughness, 0.02);
+        specParallax = saturate(length(vCurr - vPrev) / lobeWidth);
+    }
+
+    bool hasHistory = false;
+    float3 histV = 0.0;
+    float3 histS = 0.0;
+    float histCount = 0.0;
+    float histP = -1.0;
+    if (_LocalRtHistory.z > 0.0)
+    {
+        float2 uv = GRRPReprojectScreenPixel(id, _GRRPVelocity[id], _LocalRtHistory.xy);
+        if (all(uv >= 0.0) && all(uv < 1.0))
+        {
+            float2 prevPixel = uv * _GRRPScreenSize.xy - 0.5;
+            float tolerance = footprint * 1.25;
+            float4 sumV = 0.0;
+            float3 sumS = 0.0;
+            float sumP = 0.0;
+            float totalP = 0.0;
+            float total = 0.0;
+
+            int2 base = (int2)floor(prevPixel);
+            float2 fraction = frac(prevPixel);
+            [unroll]
+            for (int i = 0; i < 4; i++)
+            {
+                int2 offset = int2(i & 1, i >> 1);
+                float2 w = lerp(1.0 - fraction, fraction, float2(offset));
+                GatherHistory(base + offset, n, expected, tolerance, foliage, w.x * w.y, sumV, sumS, sumP, totalP, total);
+            }
+            if (total < 0.1)
+            {
+                int2 center = (int2)round(prevPixel);
+                [unroll]
+                for (int y = -1; y <= 1; y++)
+                {
+                    [unroll]
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        int2 p = center + int2(x, y);
+                        float2 delta = float2(p) - prevPixel;
+                        GatherHistory(p, n, expected, tolerance, foliage, rcp(1.0 + 3.0 * dot(delta, delta)), sumV, sumS, sumP, totalP, total);
+                    }
+                }
+            }
+            if (total > 0.04)
+            {
+                float invTotal = rcp(total);
+                histV = sumV.rgb * invTotal;
+                histS = sumS * invTotal;
+                histCount = sumV.a * invTotal;
+                histP = totalP > 0.04 ? sumP / totalP : -1.0;
+                hasHistory = true;
+            }
+        }
+    }
+
+    bool needNeighborhood = !isTraced || (hasHistory && _LocalRtHistory.w > 0.0 && histCount >= 2.0);
+    bool lowHistoryPixel = !hasHistory || histCount < 1.0;
+    float specTentPower = lowHistoryPixel ? 1.0 : lerp(1.6, 1.0, roughness);
+    float3 litMean = 0.0;
+    float litGeoTotal = 0.0;
+    float litGeoSq = 0.0;
+    float3 litSpatialSum = 0.0;
+    float litSpatialTotal = 0.0;
+    float3 litSpecSpatialSum = 0.0;
+    float litSpecSpatialTotal = 0.0;
+    float litPenSum = 0.0;
+    float litPenTotal = 0.0;
+    float3 fallbackSum = 0.0;
+    float3 fallbackSpecSum = 0.0;
+    float fallbackTotal = 0.0;
+    if (needNeighborhood)
+    {
+        float lowTol = footprint * spacing * 1.5;
+        float distTol = lowTol * 3.0;
+        float invDistTolSq = rcp(distTol * distTol);
+        int2 centerCell = (int2)cell;
+        int2 lowSize = (int2)_LocalRtSize.xy;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int2 p = centerCell + int2(x, y);
+                if (any(p < 0) || any(p >= lowSize)) continue;
+                float4 gTap = _LocalRtRawGuide[p];
+                if (gTap.w <= 0.0) continue;
+                float4 rawTap = _LocalRtRawVisibility[p];
+                float4 rawSpecTap = _LocalRtRawSpecVisibility[p];
+                if (!LocalRtIsFinite(rawTap.rgb) || !LocalRtIsFinite(rawSpecTap.rgb)) continue;
+                bool tapLit = rawTap.a > 0.5;
+                float3 v = tapLit ? clamp(rawTap.rgb, 0.0, LOCAL_RT_MAX_RATIO) : 0.0;
+                float3 s = tapLit ? clamp(rawSpecTap.rgb, 0.0, LOCAL_RT_MAX_RATIO) : 0.0;
+                float2 actualPixel = float2(min((uint2)p * stride + phase, (uint2)_GRRPScreenSize.xy - 1u));
+                float2 pixelDelta = (actualPixel - float2(id)) / spacing;
+                float pixelDistSq = dot(pixelDelta, pixelDelta);
+                float2 tent = saturate(1.0 - abs(pixelDelta));
+                float bilinearW = tent.x * tent.y;
+                float smoothFallback = exp2(-1.75 * pixelDistSq) * 0.08;
+                float spatialBase = bilinearW + smoothFallback;
+                float specSpatialBase = pow(max(bilinearW, 1e-4), specTentPower) * (bilinearW > 0.0 ? 1.0 : 0.0) + smoothFallback * 0.5;
+
+                if (tapLit)
+                {
+                    float geoW = LocalRtWeight(n, relative, gTap, lowTol, foliage);
+                    if (geoW > 0.0)
+                    {
+                        litMean += geoW * v;
+                        litGeoTotal += geoW;
+                        litGeoSq += geoW * geoW;
+                        float spatialW = spatialBase * geoW;
+                        if (spatialW > 0.0)
+                        {
+                            litSpatialSum += spatialW * v;
+                            litSpatialTotal += spatialW;
+                            float pTap = LocalRtSanitizePenumbra(_LocalRtRawPenumbra[p]);
+                            if (pTap >= 0.0)
+                            {
+                                litPenSum += spatialW * pTap;
+                                litPenTotal += spatialW;
+                            }
+                        }
+                        float specSpatialW = specSpatialBase * geoW;
+                        if (specSpatialW > 0.0)
+                        {
+                            litSpecSpatialSum += specSpatialW * s;
+                            litSpecSpatialTotal += specSpatialW;
+                        }
+                    }
+                }
+
+                float3 posDiff = gTap.xyz - relative;
+                float distW = saturate(1.0 - dot(posDiff, posDiff) * invDistTolSq);
+                float fbW = spatialBase * distW;
+                if (fbW > 0.0)
+                {
+                    fallbackSum += fbW * v;
+                    fallbackSpecSum += fbW * s;
+                    fallbackTotal += fbW;
+                }
+            }
+        }
+    }
+
+    float3 resV = 0.0;
+    float3 resS = 0.0;
+    float resCount = 0.0;
+    float resP = -1.0;
+
+    if (isTraced)
+    {
+        float4 rawCenter = _LocalRtRawVisibility[cell];
+        if (rawCenter.a <= 0.5)
+        {
+            resV = 0.0;
+            resS = 0.0;
+            resCount = 0.0;
+            resP = -1.0;
+        }
+        else
+        {
+            float3 curV = LocalRtSanitizeRatio(rawCenter.rgb);
+            float3 curS = LocalRtSanitizeRatio(_LocalRtRawSpecVisibility[cell].rgb);
+            float curP = LocalRtSanitizePenumbra(_LocalRtRawPenumbra[cell]);
+            resV = curV;
+            resS = curS;
+            resCount = stride > 1u ? 0.75 : 1.0;
+            resP = curP;
+
+            if (hasHistory)
+            {
+                if (histCount >= 2.0 && litGeoTotal >= 2.0)
+                {
+                    float3 mean = litMean / litGeoTotal;
+                    float excessD = ComputeBernoulliDiscrepancy(histV, mean, litGeoTotal, litGeoSq, _LocalRtHistory.w);
+                    if (excessD > 0.0)
+                    {
+                        histCount = lerp(histCount, 1.0, excessD);
+                        histV = lerp(histV, mean, excessD * 0.5);
+                    }
+                }
+                resCount = min(histCount + 1.0, LOCAL_RT_MAX_HISTORY);
+                float weight = min(_LocalRtHistory.z, 1.0 - rcp(resCount));
+                float effectiveP = curP >= 0.0 ? curP : histP;
+                if (effectiveP >= 0.0)
+                {
+                    float contact = effectiveP / footprint;
+                    weight *= lerp(0.35, 1.0, saturate(contact));
+                }
+                float specWeight = weight * (1.0 - specParallax * 0.92);
+                resV = lerp(curV, histV, weight);
+                resS = lerp(curS, histS, specWeight);
+                resP = curP >= 0.0 ? (histP >= 0.0 ? lerp(curP, histP, 0.5) : curP) : histP;
+            }
+        }
+    }
+    else
+    {
+        bool hasSpatial = litSpatialTotal > 1e-4;
+        bool hasSpecSpatial = litSpecSpatialTotal > 1e-4;
+        float3 spatialV = hasSpatial ? (litSpatialSum / litSpatialTotal) : (fallbackTotal > 1e-4 ? (fallbackSum / fallbackTotal) : 0.0);
+        float3 spatialS = hasSpecSpatial ? (litSpecSpatialSum / litSpecSpatialTotal) : (fallbackTotal > 1e-4 ? (fallbackSpecSum / fallbackTotal) : 0.0);
+        float spatialP = litPenTotal > 1e-4 ? (litPenSum / litPenTotal) : -1.0;
+
+        if (hasHistory)
+        {
+            if (histCount < 1.0 && hasSpatial)
+            {
+                resV = lerp(histV, spatialV, 0.35);
+                resS = lerp(histS, spatialS, 0.35);
+                resCount = min(histCount + 0.25, 0.95);
+                resP = spatialP >= 0.0 ? (histP >= 0.0 ? lerp(histP, spatialP, 0.35) : spatialP) : histP;
+            }
+            else
+            {
+                float specRefresh = saturate(specParallax * 1.25);
+                if (histCount >= 1.0 && litGeoTotal >= 2.0)
+                {
+                    float3 mean = litMean / litGeoTotal;
+                    float excessD = ComputeBernoulliDiscrepancy(histV, mean, litGeoTotal, litGeoSq, _LocalRtHistory.w);
+                    if (excessD > 0.0)
+                    {
+                        float3 targetV = hasSpatial ? spatialV : mean;
+                        histCount = lerp(histCount, 1.0, excessD * 0.5);
+                        histV = lerp(histV, targetV, excessD * 0.35);
+                        specRefresh = max(specRefresh, excessD * 0.5);
+                    }
+                }
+                if (specRefresh > 0.0 && hasSpecSpatial)
+                    histS = lerp(histS, spatialS, specRefresh);
+                resV = histV;
+                resS = histS;
+                resCount = histCount;
+                resP = histP;
+            }
+        }
+        else
+        {
+            resV = spatialV;
+            resS = spatialS;
+            resCount = hasSpatial ? 0.25 : 0.0;
+            resP = spatialP;
+        }
+    }
+
+    _LocalRtVisibilityOut[id] = float4(LocalRtSanitizeRatio(resV), resCount);
+    _LocalRtSpecVisibilityOut[id] = float4(LocalRtSanitizeRatio(resS), saturate(1.0 - gb1.b));
+    _LocalRtPenumbraOut[id] = resP;
+}
+
+[numthreads(8, 8, 1)]
+void Filter(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy)) return;
+    float4 guide = _LocalRtGuide[id];
+    float4 centerV = _LocalRtVisibilityIn[id];
+    float4 centerS = _LocalRtSpecVisibilityIn[id];
+    float centerP = _LocalRtPenumbraIn[id];
+    centerV.rgb = LocalRtSanitizeRatio(centerV.rgb);
+    centerS.rgb = LocalRtSanitizeRatio(centerS.rgb);
+    centerP = LocalRtSanitizePenumbra(centerP);
+    float outP = centerP;
+
+    int step = max(1, (int)_LocalRtFilterStep.x);
+    float diffMaxRadius = _LocalRtFilterStep.y;
+    float specMaxRadius = _LocalRtFilterStep.z;
+    float activeMaxRadius = max(diffMaxRadius, specMaxRadius);
+
+    if (guide.w > 0.0 && centerV.a > 0.0 && activeMaxRadius > 0.0)
+    {
+        float3 n = GRRPUnpackScreenNormal(guide.w);
+        bool foliage = LocalRtFoliage(guide.w);
+        float pixelWorld = LocalRtFootprint(guide.xyz);
+        float tolerance = pixelWorld * (1.25 + 0.35 * step);
+
+        float effectiveP = centerP;
+        if (effectiveP < 0.0)
+        {
+            static const int2 kCardinal[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+            float minNeighborP = 1e20;
+            float sumNeighborP = 0.0;
+            float countNeighborP = 0.0;
+            [unroll]
+            for (int k = 0; k < 4; k++)
+            {
+                int2 np = (int2)id + kCardinal[k] * step;
+                if (any(np < 0) || any(np >= (int2)_GRRPScreenSize.xy)) continue;
+                float npVal = LocalRtSanitizePenumbra(_LocalRtPenumbraIn[np]);
+                if (npVal < 0.0) continue;
+                float nw = LocalRtWeight(n, guide.xyz, _LocalRtGuide[np], tolerance, foliage);
+                if (nw <= 0.1) continue;
+                minNeighborP = min(minNeighborP, npVal);
+                sumNeighborP += npVal * nw;
+                countNeighborP += nw;
+            }
+            if (countNeighborP > 0.0)
+            {
+                float avgP = sumNeighborP / countNeighborP;
+                effectiveP = minNeighborP < pixelWorld * 1.25 ? minNeighborP : avgP;
+                outP = effectiveP;
+            }
+        }
+
+        float roughness = saturate(isnan(centerS.a) ? 0.5 : centerS.a);
+        float lowHistory = _LocalRtParams.x > 1.0 ? saturate((1.5 - centerV.a) / 1.25) : 0.0;
+        float penumbraPx = effectiveP >= 0.0 ? (effectiveP / pixelWorld) : 0.0;
+        float contactGuard = effectiveP >= 0.0 ? saturate(penumbraPx / 1.5) : 1.0;
+
+        float blurPixels = diffMaxRadius > 0.0 ? min(diffMaxRadius, penumbraPx) : 0.0;
+        if (diffMaxRadius > 0.0 && lowHistory > 0.0)
+            blurPixels = max(blurPixels, min(diffMaxRadius, _LocalRtParams.x * 0.75 * lowHistory));
+
+        float specBlurPx = specMaxRadius > 0.0 ? min(specMaxRadius, penumbraPx * lerp(0.75, 1.0, roughness) * contactGuard) : 0.0;
+        if (specMaxRadius > 0.0 && lowHistory > 0.0)
+            specBlurPx = max(specBlurPx, min(specMaxRadius, _LocalRtParams.x * 0.65 * lowHistory * lerp(0.35, 1.0, contactGuard)));
+
+        bool filterDiff = diffMaxRadius > 0.0 && blurPixels >= step * 0.65;
+        bool filterSpec = specMaxRadius > 0.0 && specBlurPx >= step * 0.65;
+
+        if (filterDiff || filterSpec)
+        {
+            float reach = max(effectiveP * 1.75, pixelWorld * (step * 2.25 + 1.5));
+            float refBlur = max(blurPixels, specBlurPx);
+
+            float3 sumV = 4.0 * centerV.rgb;
+            float totalV = 4.0;
+            float3 sumS = 4.0 * centerS.rgb;
+            float totalS = 4.0;
+
+            bool sparseOctave = step >= 4;
+            bool diagonalSparse = (step == 8);
+            [unroll]
+            for (int y = -1; y <= 1; y++)
+            {
+                [unroll]
+                for (int x = -1; x <= 1; x++)
+                {
+                    if (x == 0 && y == 0) continue;
+                    bool isDiagonal = (x != 0 && y != 0);
+                    if (sparseOctave && (isDiagonal != diagonalSparse)) continue;
+                    int2 p = (int2)id + int2(x, y) * step;
+                    if (any(p < 0) || any(p >= (int2)_GRRPScreenSize.xy)) continue;
+                    float4 nV = _LocalRtVisibilityIn[p];
+                    if (nV.a <= 0.0 || !LocalRtIsFinite(nV.rgb)) continue;
+                    float4 neighbor = _LocalRtGuide[p];
+                    float w = LocalRtWeight(n, guide.xyz, neighbor, tolerance, foliage);
+                    if (w <= 0.0) continue;
+                    float3 delta = neighbor.xyz - guide.xyz;
+                    w *= saturate(1.0 - dot(delta, delta) / (reach * reach));
+
+                    float nP = LocalRtSanitizePenumbra(_LocalRtPenumbraIn[p]);
+                    if (nP >= 0.0)
+                    {
+                        float nBlur = min(activeMaxRadius, nP / pixelWorld);
+                        if (nBlur < refBlur * 0.5)
+                            w *= saturate(nBlur / max(0.5, refBlur * 0.5));
+                    }
+
+                    w *= (x == 0 || y == 0) ? 2.0 : 1.0;
+
+                    if (filterDiff)
+                    {
+                        sumV += w * clamp(nV.rgb, 0.0, LOCAL_RT_MAX_RATIO);
+                        totalV += w;
+                    }
+
+                    if (filterSpec)
+                    {
+                        float4 nS = _LocalRtSpecVisibilityIn[p];
+                        if (LocalRtIsFinite(nS.rgb))
+                        {
+                            float wS = w * exp(-abs(saturate(nS.a) - roughness) * 6.0);
+                            sumS += wS * clamp(nS.rgb, 0.0, LOCAL_RT_MAX_RATIO);
+                            totalS += wS;
+                        }
+                    }
+                }
+            }
+            if (filterDiff)
+                centerV.rgb = LocalRtSanitizeRatio(sumV / totalV);
+            if (filterSpec)
+                centerS.rgb = LocalRtSanitizeRatio(sumS / totalS);
+        }
+    }
+
+    _LocalRtVisibilityOut[id] = centerV;
+    _LocalRtSpecVisibilityOut[id] = centerS;
+    _LocalRtPenumbraOut[id] = outP;
+}

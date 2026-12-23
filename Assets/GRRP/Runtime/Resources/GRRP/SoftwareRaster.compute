@@ -1,0 +1,25 @@
+#pragma kernel Clear
+#pragma kernel ClearBricks GRRP_SW_BRICK_QUEUE
+#pragma kernel PrepareBrickVisibility GRRP_SW_BRICK_QUEUE
+#pragma kernel PrepareRetest GRRP_SW_VOXELS
+#pragma kernel SplatDepth GRRP_SW_VOXELS GRRP_SW_DEPTH
+#pragma kernel SplatVisibility GRRP_SW_VOXELS
+#pragma kernel RetestDepth GRRP_SW_VOXELS GRRP_SW_DEPTH
+#pragma kernel RetestVisibility GRRP_SW_VOXELS
+#pragma kernel PrepareVoxelOrder GRRP_SW_VOXELS GRRP_SW_ORDER
+#pragma kernel BinVoxelDepth GRRP_SW_VOXELS GRRP_SW_ORDER
+#pragma kernel FinishVoxelOrder GRRP_SW_VOXELS GRRP_SW_ORDER
+#pragma kernel OrderedSplatDepth GRRP_SW_VOXELS GRRP_SW_DEPTH GRRP_SW_ORDER
+#pragma kernel BrickDepth GRRP_SW_VOXELS GRRP_SW_DEPTH GRRP_SW_BRICKS GRRP_SW_BRICK_QUEUE
+#pragma kernel BrickRetestDepth GRRP_SW_VOXELS GRRP_SW_DEPTH GRRP_SW_BRICKS GRRP_SW_BRICK_QUEUE
+#pragma kernel BrickVisibility GRRP_SW_VOXELS GRRP_SW_BRICKS GRRP_SW_BRICK_QUEUE
+#pragma kernel OrderedBrickDepth GRRP_SW_VOXELS GRRP_SW_DEPTH GRRP_SW_ORDER GRRP_SW_BRICKS GRRP_SW_BRICK_QUEUE
+#pragma kernel OpaqueDepth GRRP_SW_TRIANGLES GRRP_SW_DEPTH
+#pragma kernel OpaqueVisibility GRRP_SW_TRIANGLES
+#pragma kernel MaskedDepth GRRP_SW_TRIANGLES GRRP_SW_DEPTH GRRP_SW_MASKED
+#pragma kernel MaskedVisibility GRRP_SW_TRIANGLES GRRP_SW_MASKED
+#pragma kernel ImpostorDepth GRRP_SW_IMPOSTOR GRRP_SW_DEPTH
+#pragma kernel ImpostorVisibility GRRP_SW_IMPOSTOR
+#pragma kernel BuildFallback
+
+#include "Assets/GRRP/ShaderLibrary/Geometry/SoftwareRasterPass.hlsl"

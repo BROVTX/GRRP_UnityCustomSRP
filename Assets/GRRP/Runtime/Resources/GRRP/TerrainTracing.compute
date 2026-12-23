@@ -1,0 +1,36 @@
+#pragma kernel BuildHeightBounds
+#pragma kernel ReduceHeightBounds
+
+Texture2DArray<float> _GRRPHeightAtlas;
+RWTexture2DArray<float> _TerrainBoundsSource;
+RWTexture2DArray<float> _TerrainBoundsOutput;
+int _TerrainBoundsSize;
+int _TerrainHeightResolution;
+int _TerrainSlice;
+
+[numthreads(8, 8, 1)]
+void BuildHeightBounds(uint2 id : SV_DispatchThreadID)
+{
+    uint size = (uint)_TerrainBoundsSize;
+    if (any(id >= size)) return;
+    uint quads = (uint)_TerrainHeightResolution - 1u;
+    uint2 first = id * quads / size;
+    uint2 last = ((id + 1u) * quads + size - 1u) / size;
+    float height = 0.0;
+    for (uint y = first.y; y <= last.y; y++)
+        for (uint x = first.x; x <= last.x; x++)
+            height = max(height, _GRRPHeightAtlas.Load(int4(x, y, _TerrainSlice, 0)));
+    _TerrainBoundsOutput[uint3(id, _TerrainSlice)] = height;
+}
+
+[numthreads(8, 8, 1)]
+void ReduceHeightBounds(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint)_TerrainBoundsSize)) return;
+    int2 p = (int2)(id * 2u);
+    float h0 = _TerrainBoundsSource[int3(p, _TerrainSlice)];
+    float h1 = _TerrainBoundsSource[int3(p + int2(1, 0), _TerrainSlice)];
+    float h2 = _TerrainBoundsSource[int3(p + int2(0, 1), _TerrainSlice)];
+    float h3 = _TerrainBoundsSource[int3(p + 1, _TerrainSlice)];
+    _TerrainBoundsOutput[uint3(id, _TerrainSlice)] = max(max(h0, h1), max(h2, h3));
+}

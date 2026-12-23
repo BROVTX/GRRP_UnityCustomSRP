@@ -1,0 +1,75 @@
+#pragma kernel IntegrateRayTraced
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#include "Assets/GRRP/ShaderLibrary/Core.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Geometry/GeometryData.hlsl"
+#include "Assets/GRRP/ShaderLibrary/Lighting.hlsl"
+#include "Assets/GRRP/ShaderLibrary/VolumetricFog.hlsl"
+#include "Assets/GRRP/ShaderLibrary/RayTracing.hlsl"
+#include "Assets/GRRP/ShaderLibrary/TerrainTrace.hlsl"
+
+RWTexture2DArray<float4> _GRRPFogVolumeOut;
+float4 _GRRPFogGrid;
+float4 _GRRPFogRtParams; // x: maxShadowDistance, y: frameIndex, z/w: unused
+
+float GRRPFogHash(uint3 p)
+{
+    uint h = p.x * 1973u + p.y * 9277u + p.z * 26699u + 911u;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return (float)((h ^ (h >> 16u)) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+[numthreads(8, 8, 1)]
+void IntegrateRayTraced(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= (uint2)_GRRPFogGrid.xy))
+        return;
+    float2 uv = (pixel + 0.5) * _GRRPFogGrid.zw;
+    float3 origin, direction;
+    GRRPFogRay(uv, origin, direction);
+    float3 ambient = GRRPFogAmbient();
+    float3 sun = GRRPFogSun(direction);
+    float4 accum = float4(0, 0, 0, 1);
+    float previous = 0.0;
+    float distance = _GRRPFogVolumeParams.y;
+    uint steps = (uint)_GRRPFogVolumeParams.x;
+    float maxShadowDist = max(_GRRPFogRtParams.x, 16.0);
+    uint frameIndex = (uint)_GRRPFogRtParams.y;
+    float3 sunDir = _GRRPMainLightDirection.xyz;
+    bool hasSun = any(sun > 0.0) && dot(sunDir, sunDir) > 0.5;
+
+    for (uint z = 0u; z < steps; z++)
+    {
+        float layer = (z + 1.0) / steps;
+        float end = distance * layer * layer;
+        float first = max(previous, _GRRPFogParams.z);
+        if (end > first)
+        {
+            float dt = end - first;
+            float jitter = GRRPFogHash(uint3(pixel, z + frameIndex * 64u));
+            float sampleDist = first + lerp(0.25, 0.75, jitter) * dt;
+            float optical = GRRPFogOpticalDepth(origin.y + direction.y * first, direction.y, dt);
+            float transmittance = exp(-optical);
+            float visibility = 1.0;
+            if (hasSun)
+            {
+                float3 position = origin + direction * sampleDist;
+                bool occluded = GRRPRtTraceAnyHit(position, sunDir, 0.05, maxShadowDist, GRRP_RT_MASK_SHADOW);
+                if (!occluded)
+                {
+                    float terrainDist;
+                    occluded = GRRPTraceTerrainEx(position, sunDir, 0.05, maxShadowDist, true, terrainDist) >= 0;
+                }
+                float shadow = occluded ? 0.0 : 1.0;
+                // Fade only the finite shadow coverage at the end of the froxel range.
+                visibility = lerp(shadow, 1.0, smoothstep(0.8, 1.0, sampleDist / distance));
+            }
+            accum.rgb += accum.a * (1.0 - transmittance) * (ambient + sun * visibility);
+            accum.a *= transmittance;
+        }
+        _GRRPFogVolumeOut[uint3(pixel, z)] = accum;
+        previous = end;
+    }
+}

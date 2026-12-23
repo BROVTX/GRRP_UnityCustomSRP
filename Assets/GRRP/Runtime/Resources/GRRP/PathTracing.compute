@@ -1,0 +1,48 @@
+#pragma kernel Trace
+#pragma kernel TraceRR GRRP_PT_RR
+#pragma kernel TemporalAccumulate
+#pragma kernel HistoryFix
+#pragma kernel AtrousFilter
+#pragma kernel Remodulate
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#include "Assets/GRRP/ShaderLibrary/PathTracing.hlsl"
+
+[numthreads(8, 8, 1)]
+void Trace(uint2 id : SV_DispatchThreadID)
+{
+    GRRPTracePathPixel(id);
+}
+
+[numthreads(8, 8, 1)]
+void TraceRR(uint2 id : SV_DispatchThreadID)
+{
+    GRRPTracePathPixel(id);
+}
+
+#ifndef GRRP_PT_RR
+[numthreads(8, 8, 1)]
+void TemporalAccumulate(uint2 id : SV_DispatchThreadID)
+{
+    GRRPTemporalAccumulatePathPixel(id);
+}
+
+[numthreads(8, 8, 1)]
+void HistoryFix(uint2 id : SV_DispatchThreadID)
+{
+    GRRPHistoryFixPathPixel(id);
+}
+
+[numthreads(8, 8, 1)]
+void AtrousFilter(uint2 id : SV_DispatchThreadID)
+{
+    GRRPAtrousFilterPathPixel(id);
+}
+
+[numthreads(8, 8, 1)]
+void Remodulate(uint2 id : SV_DispatchThreadID)
+{
+    GRRPRemodulatePathPixel(id);
+}
+#endif

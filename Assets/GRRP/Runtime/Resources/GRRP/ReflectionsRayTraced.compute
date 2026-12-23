@@ -1,0 +1,12 @@
+#pragma kernel Trace
+#pragma require inlineraytracing
+#pragma use_dxc
+
+#define GRRP_SCENE_TRACE_HARDWARE
+#include "Assets/GRRP/ShaderLibrary/ReflectionTrace.hlsl"
+
+[numthreads(8, 8, 1)]
+void Trace(uint2 id : SV_DispatchThreadID)
+{
+    ReflectionTraceKernel(id);
+}

@@ -1,0 +1,375 @@
+#pragma kernel Trace
+#pragma kernel Temporal
+#pragma kernel Filter
+#pragma kernel UpsampleForRR
+
+#include "Assets/GRRP/ShaderLibrary/ReflectionTrace.hlsl"
+
+float _ReflectionTemporalClamp;
+uint _ReflectionSuppressFireflies;
+float4 _ReflectionReprojection; // voxel jitter delta in UV, previous reflection phase index
+float4 _ReflectionAtrous; // maximum radius, pass tap spacing, radius covered by earlier passes
+// x is filtered hit distance; y is raw luminance before firefly suppression.
+Texture2D<float2> _ReflectionPreviousGuide, _ReflectionGuide;
+RWTexture2D<float2> _ReflectionGuideOutput;
+RWTexture2D<float> _ReflectionHitDistOutput;
+static const int kReflectionDebugHistoryWeight = 3; // ReflectionDebug.HistoryWeight
+static const float kFireflyLuminanceRatio = 4.0;
+
+[numthreads(8, 8, 1)]
+void Trace(uint2 id : SV_DispatchThreadID)
+{
+    ReflectionTraceKernel(id);
+}
+
+float GatherReflectionHistory(float2 previousUV, float viewDistance, float hitDistance,
+    out float3 historyColor, out float2 historyGuide)
+{
+    float2 phase = float2(GRRPScreenReflectionPhase((uint)_ReflectionReprojection.z, (uint)_ReflectionParams.w));
+    float2 previousPixel = previousUV * _GRRPScreenSize.xy - 0.5;
+    float2 coord = GRRPScreenPhasedGridCoord(previousPixel, _ReflectionSize.xy, _ReflectionParams.w, phase);
+    int2 first = (int2)floor(coord);
+    float2 fraction = frac(coord);
+    float weightSum = 0.0;
+    float hitWeightSum = 0.0;
+    historyColor = 0.0;
+    historyGuide = 0.0;
+    [unroll]
+    for (uint tapIndex = 0u; tapIndex < 4u; tapIndex++)
+    {
+        int2 offset = int2(tapIndex & 1u, tapIndex >> 1u);
+        float2 factors = lerp(1.0 - fraction, fraction, float2(offset));
+        float tapWeight = factors.x * factors.y;
+        if (tapWeight <= 0.0)
+            continue;
+        int2 tap = first + offset;
+        float4 sample = _ReflectionPrevious[tap];
+        if (sample.a <= 0.0 || abs(sample.a - viewDistance) >= 0.1 * viewDistance)
+            continue;
+        historyColor += sample.rgb * tapWeight;
+        weightSum += tapWeight;
+        float2 guide = _ReflectionPreviousGuide[tap];
+        historyGuide.y += guide.y * tapWeight;
+        // Keep the guide on a miss. A newly traced near surface can immediately
+        // shrink the radius instead of inheriting a much farther hit.
+        if (hitDistance <= 0.0 || guide.x <= 2.0 * hitDistance)
+        {
+            historyGuide.x += guide.x * tapWeight;
+            hitWeightSum += tapWeight;
+        }
+    }
+    historyColor /= max(weightSum, 1e-4);
+    historyGuide.x = hitWeightSum > 1e-4 ? historyGuide.x / max(hitWeightSum, 1e-4) : hitDistance;
+    historyGuide.y /= max(weightSum, 1e-4);
+    return weightSum;
+}
+
+float ReflectionLuminance(float3 color)
+{
+    return dot(color, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 LimitReflectionFirefly(int2 cell, float3 position, float viewDistance, float3 normal,
+    float roughness, float3 color, float luminance, float reference)
+{
+    int2 size = (int2)_ReflectionSize.xy;
+    uint compatible = 0u;
+    [loop]
+    for (uint sampleIndex = 0u; sampleIndex < 9u; sampleIndex++)
+    {
+        if (sampleIndex == 4u)
+            continue;
+        int2 neighborOffset = int2(sampleIndex % 3u, sampleIndex / 3u) - 1;
+        int2 tap = cell + neighborOffset;
+        if (any(tap < 0) || any(tap >= size))
+            continue;
+        uint2 tapPixel = ReflectionSourcePixel((uint2)tap);
+        float tapDepth = _GRRPDepth[tapPixel];
+        if (tapDepth <= 0.0)
+            continue;
+        float4 tapGeometry = _GRRPGBuffer1[tapPixel];
+        float tapRoughness = 1.0 - tapGeometry.b;
+        uint shadingModel = (uint)round(_GRRPGBuffer2[tapPixel].a * 255.0);
+        if (!ReflectionHasReceiver(tapDepth, tapRoughness, shadingModel) ||
+            abs(roughness - tapRoughness) > 0.25 * _ReflectionParams.x)
+            continue;
+        float3 tapNormal = GRRPDecodeNormal(tapGeometry.rg);
+        if (dot(normal, tapNormal) < 0.8)
+            continue;
+        float3 tapPosition = GRRPReconstructCameraRelativePosition((tapPixel + 0.5) * _GRRPScreenSize.zw, tapDepth);
+        float3 offset = tapPosition - position;
+        float planeError = max(abs(dot(normal, offset)), abs(dot(tapNormal, offset)));
+        if (planeError > max(0.01 * viewDistance, 1e-4))
+            continue;
+        reference = max(reference, ReflectionLuminance(_ReflectionInput[tap].rgb));
+        if (luminance <= reference * kFireflyLuminanceRatio)
+            return color;
+        compatible++;
+    }
+    if (compatible < 2u)
+        return color;
+    return color * (reference * kFireflyLuminanceRatio / luminance);
+}
+
+// Reproject radiance and validate the receiving surface before applying the configured blend.
+// Color clamping adjusts accepted history. Output alpha is receiver distance, used for
+// disocclusion and upsampling; the hit distance is kept separately for the spatial filter.
+[numthreads(8, 8, 1)]
+void Temporal(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_ReflectionSize.xy))
+        return;
+    uint2 pixel = ReflectionSourcePixel(id);
+    float depth = _GRRPDepth[pixel];
+    float4 current = _ReflectionInput[id];
+    GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0[pixel], _GRRPGBuffer1[pixel], _GRRPGBuffer2[pixel]);
+    float roughness = 1.0 - g.smoothness;
+    if (!ReflectionHasReceiver(depth, roughness, g.shadingModel))
+    {
+        _ReflectionOutput[id] = 0.0;
+        _ReflectionGuideOutput[id] = 0.0;
+        return;
+    }
+    float2 uv = (pixel + 0.5) * _GRRPScreenSize.zw;
+    float3 position = GRRPReconstructCameraRelativePosition(uv, depth);
+    float viewDistance = length(position);
+    float hitDistance = current.a;
+    float rawLuminance = ReflectionLuminance(current.rgb);
+    float appliedWeight = 0.0;
+    bool showWeight = _ReflectionDebug == kReflectionDebugHistoryWeight;
+
+    float3 historyColor = 0.0;
+    float2 historyGuide = float2(hitDistance, 0.0);
+    float2 jitterDelta = _ReflectionHistory.xy;
+    if (any(_ReflectionReprojection.xy != 0.0) && abs(_GRRPGBuffer1[pixel].a - GRRP_VOXEL_GBUFFER_MARKER) < 0.1)
+        jitterDelta += _ReflectionReprojection.xy;
+    float2 previous = GRRPReprojectScreenPixel(pixel, _GRRPVelocity[pixel], jitterDelta);
+    if (_ReflectionHistory.w > 0.5 && (_ReflectionHistory.z > 0.0 || _ReflectionSuppressFireflies != 0u) &&
+        all(previous > 0.0) && all(previous < 1.0))
+    {
+        float coverage = GatherReflectionHistory(previous, viewDistance, hitDistance, historyColor, historyGuide);
+        if (coverage > 1e-4)
+            appliedWeight = _ReflectionHistory.z;
+    }
+
+    float3 currentColor = current.rgb;
+    [branch]
+    if (_ReflectionSuppressFireflies != 0u)
+    {
+        // Keep the previous raw sample as evidence, so a real persistent pinpoint
+        // highlight can build history even if its first sample was limited.
+        float reference = max(max(historyGuide.y, ReflectionLuminance(historyColor)), 1e-3);
+        if (rawLuminance > reference * kFireflyLuminanceRatio)
+            currentColor = LimitReflectionFirefly((int2)id, position, viewDistance, g.normalWS,
+                roughness, currentColor, rawLuminance, reference);
+    }
+    [branch]
+    if (appliedWeight > 0.0 && _ReflectionTemporalClamp > 0.0 && !showWeight)
+    {
+        float3 m1 = 0.0, m2 = 0.0;
+        int2 size = (int2)_ReflectionSize.xy;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                float3 c = _ReflectionInput[clamp((int2)id + int2(x, y), 0, size - 1)].rgb;
+                m1 += c;
+                m2 += c * c;
+            }
+        }
+        float3 mean = m1 / 9.0;
+        float3 extent = 1.25 * sqrt(max(0.0, m2 / 9.0 - mean * mean));
+        float3 clamped = clamp(historyColor, mean - extent, mean + extent);
+        historyColor = lerp(historyColor, clamped, _ReflectionTemporalClamp);
+    }
+    float3 result = showWeight ? appliedWeight.xxx : lerp(currentColor, historyColor, appliedWeight);
+    hitDistance = lerp(hitDistance, historyGuide.x, min(appliedWeight, 0.875));
+    _ReflectionOutput[id] = float4(result, viewDistance);
+    _ReflectionGuideOutput[id] = float2(hitDistance, rawLuminance);
+}
+
+float ReflectionSpatialScale(float roughness, float hitDistance, float viewDistance)
+{
+    // Keep the mirror range sharp even if Max Roughness limits tracing to glossy materials.
+    const float kMirrorRoughness = 0.04;
+    const float kGlossyRoughness = 0.2;
+    const float kNearRadius = 4.0;
+    float roughnessLimit = max(_ReflectionParams.x, kGlossyRoughness);
+    float roughnessBlend = saturate((roughness - kMirrorRoughness) / (roughnessLimit - kMirrorRoughness));
+    float roughnessSpread = roughnessBlend * (2.0 - roughnessBlend);
+    float viewShare = 1.0 - hitDistance / max(hitDistance + viewDistance, 1e-3);
+    float distanceSpread = 1.0 - viewShare * viewShare * viewShare;
+    float radius = _ReflectionAtrous.x;
+    float nearScale = min(kNearRadius, radius) / max(radius, 1.0);
+    return roughnessSpread * lerp(nearScale, 1.0, distanceSpread);
+}
+
+// Scale each scheduled step per receiver. This retains late passes on a narrower
+// footprint, while their combined support stays within the scheduled maximum radius.
+[numthreads(8, 8, 1)]
+void Filter(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_ReflectionSize.xy))
+        return;
+    float4 center = _ReflectionInput[id];
+    if (center.a <= 0.0)
+    {
+        _ReflectionOutput[id] = center;
+        return;
+    }
+    uint2 pixel = ReflectionSourcePixel(id);
+    float4 receiver = _GRRPGBuffer1[pixel];
+    float roughness = 1.0 - receiver.b;
+    float normalizedRoughness = saturate(roughness / max(_ReflectionParams.x, 1e-3));
+    float hitDistance = _ReflectionGuide[id].x;
+    float spatialScale = ReflectionSpatialScale(roughness, hitDistance, center.a);
+    float localStep = spatialScale * _ReflectionAtrous.y;
+    float passWeight = saturate(localStep);
+    if (passWeight <= 0.0)
+    {
+        _ReflectionOutput[id] = center;
+        return;
+    }
+    int spacing = clamp((int)round(localStep), 1, (int)_ReflectionAtrous.y);
+    float3 normal = GRRPDecodeNormal(receiver.rg);
+    float receiverDepth = _GRRPDepth[pixel];
+    float3 position = GRRPReconstructCameraRelativePosition((pixel + 0.5) * _GRRPScreenSize.zw, receiverDepth);
+    int2 size = (int2)_ReflectionSize.xy;
+    float centerWeight = lerp(4.0, 2.0, spatialScale);
+    float3 sum = centerWeight * center.rgb;
+    float total = centerWeight;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            if (x == 0 && y == 0)
+                continue;
+            int2 tap = (int2)id + int2(x, y) * spacing;
+            if (any(tap < 0) || any(tap >= size))
+                continue;
+            float4 neighbor = _ReflectionInput[tap];
+            if (neighbor.a <= 0.0)
+                continue;
+            uint2 tapPixel = ReflectionSourcePixel((uint2)tap);
+            float4 tapReceiver = _GRRPGBuffer1[tapPixel];
+            float3 tapNormal = GRRPDecodeNormal(tapReceiver.rg);
+            float normalWeight = pow(saturate(dot(normal, tapNormal)), 16.0);
+            float roughnessWeight = saturate(1.0 - abs(receiver.b - tapReceiver.b) / max(0.25 * _ReflectionParams.x, 1e-3));
+            if (normalWeight * roughnessWeight <= 1e-4)
+                continue;
+            float tapDepth = _GRRPDepth[tapPixel];
+            if (spacing > 1)
+            {
+                // The receiver can be coplanar across a thin foreground object.
+                float pixelSpan = max(length(float2(tapPixel) - float2(pixel)), 1.0);
+                float depthSlope = abs(tapDepth - receiverDepth) / pixelSpan;
+                float midpointDepth = _GRRPDepth[(tapPixel + pixel) / 2u];
+                if (midpointDepth > (tapDepth + receiverDepth) * 0.5 + max(depthSlope, 1e-6))
+                    continue;
+            }
+            float3 tapPosition = GRRPReconstructCameraRelativePosition((tapPixel + 0.5) * _GRRPScreenSize.zw, tapDepth);
+            float3 separation = tapPosition - position;
+            float planeError = max(abs(dot(normal, separation)), abs(dot(tapNormal, separation)));
+            float planeWeight = exp2(-planeError / max(0.01 * min(center.a, neighbor.a), 1e-4));
+            float tapHitDistance = _ReflectionGuide[tap].x;
+            float farHit = max(hitDistance, tapHitDistance);
+            float hitAgreement = farHit > 0.0 ? max(0.25, min(hitDistance, tapHitDistance) / max(farHit, 1e-4)) : 1.0;
+            float hitWeight = lerp(hitAgreement, 1.0, normalizedRoughness);
+            float kernelWeight = x == 0 || y == 0 ? 2.0 : 1.0;
+            float weight = kernelWeight * normalWeight * roughnessWeight * planeWeight * hitWeight;
+            sum += neighbor.rgb * weight;
+            total += weight;
+        }
+    }
+    _ReflectionOutput[id] = float4(lerp(center.rgb, sum / total, passWeight), center.a);
+}
+
+// Full-resolution bilateral upsample for DLSS Ray Reconstruction.
+// Converts raw reflection samples (rgb = radiance, a = hitDistance) into full-res
+// lighting input (rgb = radiance, a = viewDistance) plus full-res SpecularHitDistance.
+[numthreads(8, 8, 1)]
+void UpsampleForRR(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint2)_GRRPScreenSize.xy))
+        return;
+    float depth = _GRRPDepth[id];
+    GBufferData g = GRRPDecodeGBuffer(_GRRPGBuffer0[id], _GRRPGBuffer1[id], _GRRPGBuffer2[id]);
+    float roughness = 1.0 - g.smoothness;
+    if (!ReflectionHasReceiver(depth, roughness, g.shadingModel))
+    {
+        _ReflectionOutput[id] = 0.0;
+        _ReflectionHitDistOutput[id] = 0.0;
+        return;
+    }
+    float2 uv = (float2(id) + 0.5) * _GRRPScreenSize.zw;
+    float3 position = GRRPReconstructCameraRelativePosition(uv, depth);
+    float viewDistance = length(position);
+    if (_ReflectionParams.w < 1.5)
+    {
+        float4 raw = _ReflectionInput[id];
+        _ReflectionOutput[id] = float4(raw.rgb, viewDistance);
+        _ReflectionHitDistOutput[id] = max(raw.a, 0.0);
+        return;
+    }
+    float spacing = _ReflectionParams.w;
+    float2 phase = float2(GRRPScreenReflectionPhase((uint)_ReflectionTrace.w, (uint)spacing));
+    float2 coord = GRRPScreenPhasedGridCoord(float2(id), _ReflectionSize.xy, spacing, phase);
+    int2 size = (int2)_ReflectionSize.xy;
+    int2 centerCell = clamp((int2)round(coord), 0, size - 1);
+    float3 sumRgb = 0.0;
+    float sumHit = 0.0;
+    float totalW = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 tap = centerCell + int2(x, y);
+            if (any(tap < 0) || any(tap >= size))
+                continue;
+            uint2 tapPixel = ReflectionSourcePixel((uint2)tap);
+            float tapDepth = _GRRPDepth[tapPixel];
+            if (tapDepth <= 0.0)
+                continue;
+            float4 tapG1 = _GRRPGBuffer1[tapPixel];
+            float tapRoughness = 1.0 - tapG1.b;
+            uint tapShading = (uint)round(_GRRPGBuffer2[tapPixel].a * 255.0);
+            if (!ReflectionHasReceiver(tapDepth, tapRoughness, tapShading))
+                continue;
+            float3 tapNormal = GRRPDecodeNormal(tapG1.rg);
+            float normalW = pow(saturate(dot(g.normalWS, tapNormal)), 12.0);
+            float roughW = saturate(1.0 - abs(roughness - tapRoughness) / max(0.30 * _ReflectionParams.x, 0.05));
+            if (normalW * roughW <= 1e-4)
+                continue;
+            float3 tapPos = GRRPReconstructCameraRelativePosition((float2(tapPixel) + 0.5) * _GRRPScreenSize.zw, tapDepth);
+            float3 sep = tapPos - position;
+            float planeErr = max(abs(dot(g.normalWS, sep)), abs(dot(tapNormal, sep)));
+            float planeW = exp2(-planeErr / max(0.015 * viewDistance, 1e-4));
+            float2 delta = (float2(tapPixel) - float2(id)) / spacing;
+            float spatialW = exp2(-1.8 * dot(delta, delta));
+            float w = spatialW * normalW * roughW * planeW;
+            if (w <= 1e-5)
+                continue;
+            float4 raw = _ReflectionInput[tap];
+            sumRgb += raw.rgb * w;
+            sumHit += max(raw.a, 0.0) * w;
+            totalW += w;
+        }
+    }
+    if (totalW > 1e-4)
+    {
+        float invW = rcp(totalW);
+        _ReflectionOutput[id] = float4(sumRgb * invW, viewDistance);
+        _ReflectionHitDistOutput[id] = sumHit * invW;
+    }
+    else
+    {
+        _ReflectionOutput[id] = 0.0;
+        _ReflectionHitDistOutput[id] = 0.0;
+    }
+}
