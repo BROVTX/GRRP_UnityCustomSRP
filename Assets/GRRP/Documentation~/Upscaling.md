@@ -1,23 +1,25 @@
-# Реконструкция изображения
+# Image Reconstruction
 
-Откройте **Camera → Rendering → Anti-aliasing** и выберите **DLSS** или **FSR 3.1**. **DLAA** и **Native AA** используют полное выходное разрешение камеры. **Quality**, **Balanced**, **Performance** и **Ultra Performance** снижают внутреннее разрешение. Размер выхода задаёт камера или её Render Texture. Пресет камеры задаёт масштаб рендера в режимах DLSS и FSR.
+**English** | [Русский](Upscaling.ru.md)
 
-Для DLSS нужна RTX на Windows с Direct3D 11 или 12 и встроенный пакет Unity NVIDIA. Если пакет отключён, инспектор камеры предлагает **Install NVIDIA Module**. Unity 6000.3.11f1 добавила пресеты L и M. Ранние патчи 6.3 показывают пресеты, поддерживаемые своей версией модуля.
+Open **Camera → Rendering → Anti-aliasing** and pick **DLSS** or **FSR 3.1**. **DLAA** and **Native AA** use the camera's full output resolution. **Quality**, **Balanced**, **Performance** and **Ultra Performance** lower the internal resolution. The output size is set by the camera or its Render Texture. The camera preset selects the render scale in DLSS and FSR modes.
 
-| Model Preset | Назначение |
+DLSS requires an RTX GPU on Windows with Direct3D 11 or 12 and the built-in Unity NVIDIA package. If the package is disabled, the camera inspector offers **Install NVIDIA Module**. Unity 6000.3.11f1 added the L and M presets. Early 6.3 patches show the presets supported by their module version.
+
+| Model Preset | Purpose |
 | --- | --- |
-| Recommended | K для DLAA, Quality и Balanced, M для Performance, L для Ultra Performance на DLSS 4.5 |
-| DLSS 3 · F (CNN) | Исходная модель CNN |
-| DLSS 4 · J | Первая модель Transformer с более коротким следом истории |
-| DLSS 4 · K | Модель Transformer с более стабильными деталями |
-| DLSS 4.5 · L | Второе поколение Transformer, оптимизированное для Ultra Performance |
-| DLSS 4.5 · M | Второе поколение Transformer, оптимизированное для Performance |
+| Recommended | K for DLAA, Quality and Balanced; M for Performance; L for Ultra Performance on DLSS 4.5 |
+| DLSS 3 · F (CNN) | The original CNN model |
+| DLSS 4 · J | The first Transformer model with a shorter history trail |
+| DLSS 4 · K | Transformer model with more stable detail |
+| DLSS 4.5 · L | Second-generation Transformer optimised for Ultra Performance |
+| DLSS 4.5 · M | Second-generation Transformer optimised for Performance |
 
-FSR 3.1.3 выполняется на compute shaders из архива. В инспекторе **Sharpness** регулирует RCAS. Значение 0 пропускает этот проход. Маска реактивности учитывает смешивание прозрачных объектов с непрозрачной сценой. Ортографическая камера использует реконструкцию GRRP, поскольку этот backend FSR восстанавливает глубину для перспективной проекции.
+FSR 3.1.3 runs on the compute shaders from the archive. In the inspector, **Sharpness** controls RCAS. A value of 0 skips that pass. The reactive mask accounts for transparent objects blended over the opaque scene. An orthographic camera uses GRRP reconstruction, because this FSR backend reconstructs depth for perspective projection.
 
-**CameraReconstruction** выбирает один проход и ведёт историю отдельно для каждой камеры. DLSS и FSR используют HDR-буфер сцены, depth и motion vectors до тонмаппинга. Jitter и motion vectors согласуются с внутренним разрешением. Геометрический LOD использует высоту выходного кадра. При смене разрешения, режима, модели или скачке камеры история сбрасывается. Для явного сброса на монтажном переходе можно вызвать `GRRPCamera.ResetTemporalHistory()`.
+**CameraReconstruction** selects one pass and keeps history separately per camera. DLSS and FSR use the scene HDR buffer, depth and motion vectors before tonemapping. Jitter and motion vectors match the internal resolution. Geometry LOD uses the output frame height. Changing resolution, mode, model or teleporting the camera resets history. To reset explicitly on a cut, call `GRRPCamera.ResetTemporalHistory()`.
 
-Если выбранный backend недоступен, камера использует встроенный TAA для Native AA или TSR при меньшем внутреннем разрешении. В профилировщике проходы называются **GRRP DLSS** и **GRRP FSR 3.1**.
+If the selected backend is unavailable, the camera falls back to built-in TAA for Native AA or TSR at a lower internal resolution. In the profiler the passes are named **GRRP DLSS** and **GRRP FSR 3.1**.
 
 - [Unity 6000.3.11f1](https://unity.com/releases/editor/whats-new/6000.3.11f1)
 - [NVIDIA DLSS 4.5](https://www.nvidia.com/en-us/geforce/news/dlss-4-5-dynamic-multi-frame-gen-6x-2nd-gen-transformer-super-res/)

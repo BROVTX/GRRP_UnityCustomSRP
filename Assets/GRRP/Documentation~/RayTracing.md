@@ -1,53 +1,55 @@
-# Аппаратная трассировка лучей
+# Hardware Ray Tracing
 
-GRRP трассирует треугольники через DXR inline ray queries (DXR 1.1, Direct3D 12). Нужна видеокарта с поддержкой inline ray tracing. Без неё GI переходит в Software, а тени в Virtual Shadow Maps. Инспектор GRRP Asset и Volume показывают это предупреждением.
+**English** | [Русский](RayTracing.ru.md)
+
+GRRP traces triangles through DXR inline ray queries (DXR 1.1, Direct3D 12). A GPU with inline ray tracing support is required. Without it, GI switches to Software and shadows switch to Virtual Shadow Maps. The GRRP Asset and Volume inspectors show a warning about this.
 
 - **GI**: Volume → Lighting → Global Illumination → **Tracing → Hardware**.
-- **Тени**: GRRP Asset → Shadows → **Technique → Ray Traced**.
+- **Shadows**: GRRP Asset → Shadows → **Technique → Ray Traced**.
 
-Оба эффекта используют одну структуру ускорения на кадр, общую для всех камер.
+Both effects share one acceleration structure per frame, common to all cameras.
 
-## Геометрия
+## Geometry
 
-Для каждого меша заранее запекается ассет `RayTracingGeometry` в `Assets/GRRPGenerated/RayTracing`, ссылка хранится в каталоге геометрии GRRP. Ассет содержит:
+For each mesh a `RayTracingGeometry` asset is pre-baked into `Assets/GRRPGenerated/RayTracing`, referenced from the GRRP geometry catalog. The asset contains:
 
-- меш для BLAS. Если треугольников больше **Proxy Triangle Budget** (по умолчанию 250 000), это прокси, вырезанный из кластерного DAG через `GRRPBuilder lodcut`. Листва в прокси остаётся альфа-тестируемыми карточками. Меши в пределах бюджета трассируются как есть;
-- упакованные атрибуты точки попадания: октаэдрическая нормаль и UV, 8 байт на вершину, плюс индексы.
+- a mesh for the BLAS. If the triangle count exceeds **Proxy Triangle Budget** (default 250,000), it is a proxy cut from the cluster DAG via `GRRPBuilder lodcut`. Foliage in the proxy stays as alpha-tested cards. Meshes within the budget are traced as-is;
+- packed hit attributes: octahedral normal and UV, 8 bytes per vertex, plus indices.
 
-При загрузке атрибуты только копируются в общий пул GPU, поэтому подготовка быстрая. В редакторе недостающая геометрия запекается автоматически в фоне, когда RT-эффект её запрашивает (**Bake Automatically**). Крупные меши режутся отдельным процессом по одному. Изменение исходного меша или бюджета вызывает перезапекание. **Tools → GRRP → Bake Ray Tracing Geometry** запекает всё для открытых сцен. Сборка плеера запекает недостающее, если GRRP Asset или любой Volume Profile использует RT.
+On load, attributes are only copied into a shared GPU pool, so preparation is fast. In the editor, missing geometry is baked automatically in the background when an RT effect requests it (**Bake Automatically**). Large meshes are cut one at a time in a separate process. Changing the source mesh or the budget triggers a re-bake. **Tools → GRRP → Bake Ray Tracing Geometry** bakes everything for the open scenes. A player build bakes what is missing if the GRRP Asset or any Volume Profile uses RT.
 
-Одинаковые экземпляры одной геометрии (деревья Terrain, сборки MegaPlants) добавляются в структуру одной инстансированной группой. Лес из тысяч деревьев строит по одному BLAS на вид. Обычные MeshRenderer добавляются по отдельности, и их перемещение обновляет только трансформ экземпляра. Набор объектов перестраивается при структурных изменениях сцены, а не при стриминге кластеров. Используется LOD0, прозрачные материалы не участвуют.
+Identical instances of one geometry (Terrain trees, MegaPlants assemblies) are added to the structure as a single instanced group. A forest of thousands of trees builds one BLAS per view. Regular MeshRenderers are added individually, and moving one updates only the instance transform. The object set is rebuilt on structural scene changes, not on cluster streaming. LOD0 is used; transparent materials do not participate.
 
-Cutout-материалы проверяются по атласу альфа-масок GRRP, поэтому любой шейдер с проходом GRRPResolve работает без отдельного RT-прохода. Альбедо в точке попадания берётся из атласа материалов 64×64 с учётом тайлинга базовой текстуры. Terrain по-прежнему пересекается по карте высот.
+Cutout materials are tested against the GRRP alpha mask atlas, so any shader with a GRRPResolve pass works without a separate RT pass. Albedo at the hit point comes from a 64×64 material atlas taking the base texture tiling into account. Terrain is still intersected through its height map.
 
-## GI в режиме Hardware
+## GI in Hardware mode
 
-Пробы, освещение точки отскока, кэш поверхностей, листва и денойз те же, что и в Software. Отличаются запросы к сцене: первичный луч идёт по треугольникам до **Ray Length**, видимость солнца, неба и источников из точки отскока проверяется лучами по тем же треугольникам. Оба режима используют экранные попадания с проверкой видимости по своей структуре сцены. Для совпавшей поверхности используются позиция, материал и ID из G-buffer, в том числе при чтении кэша отскоков. Для заэкранных материалов Hardware GI использует тот же диффузный коэффициент, что и Software, включая результат прохода GRRPSdfSurface. Лучи стартуют за пределами окрестности приёмника (2 см или два пикселя проекции), поскольку прокси отличается от растеризованной поверхности. Контакт сохраняет GTAO.
+Probes, bounce point lighting, the surface cache, foliage and denoising are the same as in Software. The scene queries differ: the primary ray follows triangles up to **Ray Length**, and sun, sky and light visibility from the bounce point is tested with rays against the same triangles. Both modes use screen hits with a visibility check against their own scene structure. For a matched surface, position, material and ID come from the G-buffer, including when reading the bounce cache. For off-screen materials, Hardware GI uses the same diffuse factor as Software, including the GRRPSdfSurface pass result. Rays start outside the receiver neighbourhood (2 cm or two pixels of projection), because the proxy differs from the rasterised surface. Contact is preserved by GTAO.
 
-| Параметр | По умолчанию | Назначение |
+| Parameter | Default | Purpose |
 | --- | --- | --- |
-| Rays per Probe | 2 | Лучей на пробу за кадр, от 1 до 64 |
-| Ray Length | 256 | Максимальная длина луча. Вышедший луч получает свет неба |
-| Bounce Distance | 12 | Дальность попадания, способного дать отскок |
-| Surface Cache, Pixel Spacing | | Как в Software |
-| Temporal Weight, Temporal Clamp, Filter Radius | | Общий денойз |
+| Rays per Probe | 2 | Rays per probe per frame, 1 to 64 |
+| Ray Length | 256 | Maximum ray length. A ray that exits gets sky light |
+| Bounce Distance | 12 | Reach of a hit that can produce a bounce |
+| Surface Cache, Pixel Spacing | | As in Software |
+| Temporal Weight, Temporal Clamp, Filter Radius | | Shared denoiser |
 
-Screen Trace Distance доступен в обоих режимах. Настройки полей расстояний и их отладка скрыты в режиме Hardware. Отладка: Indirect Lighting, Irradiance, History Weight, **Ray Traced Hit Normals** и **Ray Traced Hit Albedo** (нормаль и альбедо первого попадания пробы, промах чёрный).
+Screen Trace Distance is available in both modes. Distance field settings and their debug views are hidden in Hardware mode. Debug: Indirect Lighting, Irradiance, History Weight, **Ray Traced Hit Normals** and **Ray Traced Hit Albedo** (normal and albedo of the probe's first hit, misses are black).
 
-## Просмотр BVH
+## BVH view
 
-В GRRP Asset → Debug → Debug View выберите **BVH Normals** или **BVH Albedo**. Лучи из камеры показывают ближайшие треугольники из структуры ускорения DXR с альфа-тестом. В первом режиме видны интерполированные нормали в мировом пространстве, во втором — базовый цвет из атласа RT. Промахи чёрные. Режимы доступны независимо от настройки GI в Volume.
+In GRRP Asset → Debug → Debug View pick **BVH Normals** or **BVH Albedo**. Rays from the camera show the nearest triangles from the DXR acceleration structure with alpha testing. The first mode shows interpolated normals in world space, the second shows base colour from the RT atlas. Misses are black. The modes are available regardless of the GI setting in the Volume.
 
-## Тени Ray Traced
+## Ray Traced shadows
 
-Для каждого пикселя основного направленного света запускается **Rays per Pixel** лучей к диску солнца радиусом **Sun Angular Radius**, с альфа-тестом, до **Max Ray Distance**. Средняя дистанция до блокера задаёт ширину полутени для фильтра. Денойз общий с PCSS и SMRT: темпоральное накопление по позиции и нормали и пространственный фильтр, радиус которого следует ширине полутени. Карты теней сохраняются как лёгкий фолбэк для прозрачности и тумана: два каскада по 1024, центрированные на камере и кэшируемые. Настройки карт в этом режиме скрыты.
+For each pixel of the main directional light, **Rays per Pixel** rays are cast towards the sun disc of radius **Sun Angular Radius**, with alpha testing, up to **Max Ray Distance**. The average blocker distance sets the penumbra width for the filter. The denoiser is shared with PCSS and SMRT: temporal accumulation by position and normal, and a spatial filter whose radius follows the penumbra width. Shadow maps are kept as a light fallback for transparency and fog: two cascades of 1024, camera-centred and cached. The map settings are hidden in this mode.
 
-## Пространственный фильтр теней
+## Spatial shadow filter
 
-Ширина полутени в мире переводится в пиксели по глубине. На поверхности, наклонённой к камере, экранный шаг покрывает вдоль склона большое расстояние, и полутень размывалась. Теперь вес соседа зависит от расстояния до него на поверхности в мире относительно ширины полутени. Ядро сужается вдоль склона и сохраняет ширину поперёк, а соседи за разрывом глубины отбрасываются. Правило действует для PCSS, SMRT и Ray Traced.
+The world-space penumbra width is converted to pixels by depth. On a surface tilted towards the camera, a screen-space step covers a large distance along the slope, and the penumbra got blurred. Now the neighbour weight depends on its world-space distance along the surface relative to the penumbra width. The kernel narrows along the slope and keeps its width across it, and neighbours across a depth discontinuity are discarded. The rule applies to PCSS, SMRT and Ray Traced.
 
-## Профилировщик и проверка
+## Profiler and verification
 
-Проходы: **GRRP Ray Tracing Build**, **GRRP Global Illumination Ray Traced**, **GRRP Ray Traced Shadow Samples**. Тест `GRRP.Editor.GRRPRayTracingTest.Run` в batchmode запекает лес тестовой сцены, сохраняет кадры и отладку в `Logs/grrp_ray_tracing` и сравнивает режимы попеременным замером.
+Passes: **GRRP Ray Tracing Build**, **GRRP Global Illumination Ray Traced**, **GRRP Ray Traced Shadow Samples**. The test `GRRP.Editor.GRRPRayTracingTest.Run` in batchmode bakes the test scene forest, saves frames and debug views into `Logs/grrp_ray_tracing`, and compares modes with interleaved measurements.
 
-Ограничения: деформации вершин (будущий ветер) потребуют обновляемых BLAS. Тени локальных источников в режиме Hardware GI не трассируются полями расстояний.
+Limitations: vertex deformation (future wind) will require updatable BLAS. Local light shadows in Hardware GI mode are not traced through distance fields.

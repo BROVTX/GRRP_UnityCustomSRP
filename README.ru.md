@@ -84,13 +84,13 @@ THIRD-PARTY-NOTICES.md      лицензии сторонних компонен
 
 ## Документация
 
-- [SDF-GI](Assets/GRRP/Documentation~/SDF-GI.md)
-- [Ray Tracing](Assets/GRRP/Documentation~/RayTracing.md)
-- [Soft Shadows](Assets/GRRP/Documentation~/Soft-Shadows.md)
-- [Local Lighting](Assets/GRRP/Documentation~/Local-Lighting.md)
-- [Tessellation](Assets/GRRP/Documentation~/Tessellation.md)
-- [Foliage, Raster, Wind](Assets/GRRP/Documentation~/Foliage-Raster-Wind.md)
-- [Upscaling (DLSS / FSR)](Assets/GRRP/Documentation~/Upscaling.md)
+- [SDF-GI](Assets/GRRP/Documentation~/SDF-GI.ru.md)
+- [Ray Tracing](Assets/GRRP/Documentation~/RayTracing.ru.md)
+- [Soft Shadows](Assets/GRRP/Documentation~/Soft-Shadows.ru.md)
+- [Local Lighting](Assets/GRRP/Documentation~/Local-Lighting.ru.md)
+- [Tessellation](Assets/GRRP/Documentation~/Tessellation.ru.md)
+- [Foliage, Raster, Wind](Assets/GRRP/Documentation~/Foliage-Raster-Wind.ru.md)
+- [Upscaling (DLSS / FSR)](Assets/GRRP/Documentation~/Upscaling.ru.md)
 
 ## Сторонние компоненты
 

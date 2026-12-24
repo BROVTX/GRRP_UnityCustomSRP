@@ -1,24 +1,26 @@
-# Мягкие тени
+# Soft Shadows
 
-В **GRRP Asset → Shadows → Filter** выберите **PCSS** или **SMRT**. Существующие настройки открываются с **PCF**. PCSS поддерживает каскадные и виртуальные карты. SMRT использует виртуальные карты. При переходе пайплайна на каскады применяется PCSS.
+**English** | [Русский](Soft-Shadows.ru.md)
 
-PCSS сначала оценивает дистанцию от поверхности до блокеров, затем фильтрует сравнения глубины с радиусом, пропорциональным этой дистанции и угловому радиусу солнца. SMRT проверяет глубину вдоль лучей к диску солнца в виртуальной карте. Дальность луча зависит от самого дальнего найденного блокера. При перепаде глубины **Gap Filling** повторно проверяет пропущенные пересечения с ближним и дальним слоем. Это приближение для карты, которая хранит один слой глубины в текселе. Лучи за пределом доступных страниц отбрасываются.
+In **GRRP Asset → Shadows → Filter**, pick **PCSS** or **SMRT**. Existing settings open with **PCF**. PCSS supports cascaded and virtual maps. SMRT uses virtual maps. When the pipeline switches to cascades, PCSS is applied.
 
-| Настройка | По умолчанию | Назначение |
+PCSS first estimates the surface-to-blocker distance, then filters depth comparisons with a radius proportional to that distance and the sun's angular radius. SMRT probes depth along rays towards the sun disc in the virtual map. The ray reach depends on the farthest blocker found. On depth discontinuities **Gap Filling** re-checks missed intersections against the near and far layers. This is an approximation for a map that stores one depth layer per texel. Rays beyond the available pages are discarded.
+
+| Setting | Default | Purpose |
 | --- | --- | --- |
-| Sun Angular Radius | 0,27° | Размер диска солнца. При 0 тени жёсткие |
-| Blocker Search | 10 | Радиус поиска блокеров в текселях карты |
-| Blocker Samples | 8 | От 1 до 32 выборок вокруг пикселя для PCSS и SMRT. Центр проверяется отдельно для сохранения контакта |
-| Max Penumbra | 16 | Максимальный радиус выборки в текселях карты |
-| Penumbra Offset | 0 | Расстояние в метрах от блокера, в пределах которого тень PCSS остаётся резкой и не начинает размываться |
-| Penumbra Samples | 12 | От 1 до 32 выборок фильтра PCSS. В режиме SMRT используется при переходе на каскады |
-| Rays / Samples per Ray | 4 / 6 | От 1 до 8 лучей и от 1 до 12 шагов каждого луча SMRT |
-| Gap Filling | 1 | Сила коррекции засветов SMRT на перепадах глубины. При 0 дополнительные проверки отключены |
-| Max Denoise Radius | 7 | Верхняя граница пространственного фильтра в экранных пикселях |
-| Temporal Weight | 0,92 | Максимальный вес прошедшей геометрическую проверку истории |
-| Temporal Clamp | 0,3 | Сила коррекции истории по соседям. При 0 клампинг отключён |
-| Half Resolution | Выкл. | Снижает стоимость выборок. Полное разрешение лучше сохраняет мелкий контакт |
+| Sun Angular Radius | 0.27° | Size of the sun disc. At 0 shadows are hard |
+| Blocker Search | 10 | Blocker search radius in map texels |
+| Blocker Samples | 8 | 1 to 32 samples around the pixel for PCSS and SMRT. The centre is checked separately to keep contact |
+| Max Penumbra | 16 | Maximum sample radius in map texels |
+| Penumbra Offset | 0 | Distance in metres from the blocker within which the PCSS shadow stays sharp and does not start to blur |
+| Penumbra Samples | 12 | 1 to 32 PCSS filter samples. In SMRT mode used when falling back to cascades |
+| Rays / Samples per Ray | 4 / 6 | 1 to 8 rays and 1 to 12 steps per ray for SMRT |
+| Gap Filling | 1 | Strength of the SMRT light-leak correction on depth discontinuities. At 0 the extra checks are disabled |
+| Max Denoise Radius | 7 | Upper bound of the spatial filter in screen pixels |
+| Temporal Weight | 0.92 | Maximum weight of history that passed the geometry check |
+| Temporal Clamp | 0.3 | Strength of the history correction from neighbours. At 0 clamping is disabled |
+| Half Resolution | Off | Reduces sample cost. Full resolution preserves fine contact better |
 
-При одной выборке её положение по-прежнему меняется каждый кадр. Темпоральный проход использует motion vectors, jitter, положение и нормаль поверхности. Вес набирается после нормировки валидных выборок. Радиус пространственного прохода зависит от дистанции до блокера. Вблизи контакта пространственное размытие пропускается, а история слабее влияет на переход. Отфильтрованный результат не записывается в историю. Вес соседа в пространственном фильтре учитывает расстояние до него на поверхности в мире относительно ширины полутени, поэтому на поверхностях под острым углом к камере полутень не размывается вдоль склона.
+With a single sample, its position still changes every frame. The temporal pass uses motion vectors, jitter, surface position and normal. The weight is accumulated after normalising valid samples. The spatial pass radius depends on the distance to the blocker. Near contact the spatial blur is skipped and history has less influence on the transition. The filtered result is not written into history. The neighbour weight in the spatial filter accounts for its world-space distance along the surface relative to the penumbra width, so on surfaces at a grazing angle to the camera the penumbra is not blurred along the slope.
 
-Маска используется для непрозрачного прямого света и маски солнечных теней GTAO. **Debug View → Shadows** показывает эту маску в оттенках серого в пределах её покрытия. Прозрачность, туман и проверка солнца внутри отскока GI используют исходную карту теней. В профилировщике проходы видны как **GRRP Soft Shadow Samples** и **GRRP Soft Shadow Denoise**.
+The mask is used for opaque direct light and for the sun shadow mask of GTAO. **Debug View → Shadows** shows this mask in grayscale within its coverage. Transparency, fog and the sun check inside the GI bounce use the original shadow map. In the profiler the passes appear as **GRRP Soft Shadow Samples** and **GRRP Soft Shadow Denoise**.
