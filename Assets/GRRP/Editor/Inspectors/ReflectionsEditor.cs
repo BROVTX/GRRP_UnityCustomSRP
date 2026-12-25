@@ -46,6 +46,17 @@ namespace GRRP.Editor
             m_DebugView = Unpack(o.Find(x => x.debugView));
         }
 
+        static bool AdvancedFoldout()
+        {
+            const string key = "GRRP.ReflectionsEditor.Advanced";
+            bool expanded = SessionState.GetBool(key, false);
+            EditorGUI.BeginChangeCheck();
+            expanded = GRRPStyles.AdvancedFoldout(expanded);
+            if (EditorGUI.EndChangeCheck())
+                SessionState.SetBool(key, expanded);
+            return expanded;
+        }
+
         public override void OnInspectorGUI()
         {
             PropertyField(m_Enabled);
@@ -53,42 +64,41 @@ namespace GRRP.Editor
             var tracing = (ReflectionTracing)m_Tracing.value.enumValueIndex;
             bool sceneTracing = tracing != ReflectionTracing.ScreenSpace;
             if (tracing == ReflectionTracing.Hardware && !RayTracingScene.Supported)
-                EditorGUILayout.HelpBox("This device does not support inline ray tracing. Software tracing is used.", MessageType.Info);
-            if (sceneTracing)
-                PropertyField(m_UseScreenSpace);
+                EditorGUILayout.HelpBox("Inline ray tracing is unavailable on this device. Using software tracing.", MessageType.Info);
             PropertyField(m_Intensity);
             PropertyField(m_MaxRoughness);
+            DrawResolution();
 
             bool screen = !sceneTracing || m_UseScreenSpace.value.boolValue;
             if (screen)
-            {
-                EditorGUILayout.Space();
-                EditorGUILayout.LabelField("Screen Space", EditorStyles.miniLabel);
-                PropertyField(m_ScreenTraceDistance, new GUIContent("Trace Distance"));
-                PropertyField(m_ScreenSteps, new GUIContent("Steps"));
-                PropertyField(m_ScreenThickness, new GUIContent("Thickness"));
-            }
+                PropertyField(m_ScreenTraceDistance, new GUIContent("Screen Distance"));
             if (sceneTracing)
+                PropertyField(m_TraceDistance, new GUIContent("Trace Distance"));
+
+            if (AdvancedFoldout())
             {
-                EditorGUILayout.Space();
-                EditorGUILayout.LabelField(tracing == ReflectionTracing.Hardware ? "Ray Tracing" : "Distance Fields", EditorStyles.miniLabel);
-                PropertyField(m_TraceDistance);
+                EditorGUI.indentLevel++;
+                if (sceneTracing)
+                    PropertyField(m_UseScreenSpace, new GUIContent("Use Screen Space"));
+                if (screen)
+                {
+                    PropertyField(m_ScreenSteps, new GUIContent("Screen Steps"));
+                    PropertyField(m_ScreenThickness, new GUIContent("Thickness"));
+                }
                 if (tracing == ReflectionTracing.Software)
-                    PropertyField(m_MeshTraceDistance);
+                    PropertyField(m_MeshTraceDistance, new GUIContent("Mesh Distance"));
+                EditorGUILayout.Space(2f);
+                EditorGUILayout.LabelField("Denoise", EditorStyles.miniBoldLabel);
+                PropertyField(m_TemporalWeight, new GUIContent("Temporal Weight"));
+                PropertyField(m_TemporalClamp, new GUIContent("Temporal Clamp"));
+                PropertyField(m_SuppressFireflies, new GUIContent("Suppress Fireflies"));
+                PropertyField(m_FilterRadius, new GUIContent("Spatial Radius"));
+                PropertyField(m_FilterIterations, new GUIContent("À-Trous Passes"));
+                EditorGUI.indentLevel--;
             }
 
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Quality", EditorStyles.miniLabel);
-            DrawResolution();
-            PropertyField(m_TemporalWeight);
-            PropertyField(m_TemporalClamp);
-            PropertyField(m_SuppressFireflies);
-            PropertyField(m_FilterRadius, new GUIContent("Max Spatial Radius"));
-            PropertyField(m_FilterIterations, new GUIContent("À Trous Iterations"));
-
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Debug", EditorStyles.miniLabel);
-            PropertyField(m_DebugView);
+            EditorGUILayout.Space(2f);
+            PropertyField(m_DebugView, new GUIContent("Debug View"));
         }
 
         void DrawResolution()

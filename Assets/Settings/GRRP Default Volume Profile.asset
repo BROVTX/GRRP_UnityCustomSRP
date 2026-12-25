@@ -805,12 +805,6 @@ MonoBehaviour:
   fireflySuppression:
     m_OverrideState: 0
     m_Value: 1
-  historyFix:
-    m_OverrideState: 0
-    m_Value: 1
-  historyFixFrames:
-    m_OverrideState: 0
-    m_Value: 4
   spatialIterations:
     m_OverrideState: 0
     m_Value: 5

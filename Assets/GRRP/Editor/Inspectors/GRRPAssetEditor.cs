@@ -8,93 +8,167 @@ namespace GRRP.Editor
     {
         static readonly string[] s_CascadeFilters = { "PCF", "PCSS" };
 
+        static bool GetFoldout(string key, bool defaultValue = false) =>
+            SessionState.GetBool("GRRP.AssetEditor." + key, defaultValue);
+
+        static void SetFoldout(string key, bool value) =>
+            SessionState.SetBool("GRRP.AssetEditor." + key, value);
+
+        static bool DrawAdvancedFoldout(string section)
+        {
+            string key = "Adv." + section;
+            bool expanded = GetFoldout(key, false);
+            EditorGUI.BeginChangeCheck();
+            expanded = GRRPStyles.AdvancedFoldout(expanded);
+            if (EditorGUI.EndChangeCheck())
+                SetFoldout(key, expanded);
+            return expanded;
+        }
+
         public override void OnInspectorGUI()
         {
             serializedObject.Update();
             GRRPStyles.Header("Status");
             GRRPStatusGUI.Draw();
 
+            DrawGeometrySection();
+            DrawFoliageSection();
+            DrawShadowsSection();
+            DrawLocalShadowsSection();
+            DrawRayTracingSection();
+            DrawQualitySection();
+            DrawDefaultsSection();
+            DrawDebugSection();
+
+            serializedObject.ApplyModifiedProperties();
+
+            EditorGUILayout.Space(6f);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("Bake Geometry", GUILayout.Height(24f)))
+                    GeometryBaker.BakeScene();
+                if (GUILayout.Button("Clear Cache", GUILayout.Height(24f)))
+                    GeometryBaker.ClearCache();
+                if (GUILayout.Button("Stats", GUILayout.Height(24f)))
+                    GRRPStatsWindow.Open();
+            }
+        }
+
+        void DrawGeometrySection()
+        {
             GRRPStyles.Header("Geometry");
             SerializedProperty geometry = serializedObject.FindProperty("geometry");
-            Field(geometry, "pixelError", "Triangle Pixel Error");
+            Field(geometry, "pixelError", "Pixel Error");
+            Field(geometry, "pagePoolMegabytes", "Memory Pool (MB)");
+            SerializedProperty tessellation = geometry.FindPropertyRelative("tessellation");
             Field(geometry, "tessellation", "Tessellation");
-            using (new EditorGUI.DisabledScope(!geometry.FindPropertyRelative("tessellation").boolValue))
+            if (tessellation.boolValue || tessellation.hasMultipleDifferentValues)
             {
-                Field(geometry, "tessellationDebug", "Tessellation Debug");
-                Field(geometry, "tessellationShadows", "Tessellation Shadows");
-                Field(geometry, "tessellationEdgePixels", "Tessellation Edge Pixels");
+                EditorGUI.indentLevel++;
+                Field(geometry, "tessellationEdgePixels", "Edge Pixels");
+                Field(geometry, "tessellationShadows", "Shadows");
+                EditorGUI.indentLevel--;
             }
-            Field(geometry, "impostorPixelSize", "Impostor Pixel Size");
+            Field(geometry, "impostorPixelSize", "Impostor Size");
+
+            if (!DrawAdvancedFoldout("Geometry"))
+                return;
+
+            EditorGUI.indentLevel++;
             Field(geometry, "occlusionCulling", "Occlusion Culling");
             Field(geometry, "rasterBackend", "Raster Backend");
             Field(geometry, "softwareRaster", "Software Raster");
-            Field(geometry, "softwareComputeBackend", "Software Compute Backend");
             using (new EditorGUI.DisabledScope(geometry.FindPropertyRelative("softwareRaster").intValue == (int)SoftwareRasterMode.Off))
-                Field(geometry, "softwareTrianglePixels", "Software Triangle Pixels");
-            Field(geometry, "terrainLodDistance", "Terrain LOD Distance");
-            Field(geometry, "positionPrecision", "Position Precision (bits)");
-            GRRPStyles.SubHeader("Memory");
-            Field(geometry, "pagePoolMegabytes", "Page Pool (MB)");
-            Field(geometry, "streamingMegabytesPerFrame", "Streaming per Frame (MB)");
-            Field(geometry, "maxVisibleClusters", "Visible Cluster Capacity");
-            GRRPStyles.SubHeader("Scene Loading");
-            Field(geometry, "rendererRegistrationMilliseconds", "Registration Budget (ms)");
-            Field(geometry, "renderersPerFrame", "Renderers per Frame");
-            Field(geometry, "sdfBulkUpdateInterval", "SDF Bulk Update Interval");
-            GRRPStyles.SubHeader("SDF Clipmap Budget");
-            Field(geometry, "sdfClipmapPagesPerFrame", "Pages per Frame");
-            Field(geometry, "sdfClipmapCandidatesPerFrame", "Candidates per Frame");
-            Field(geometry, "sdfClipmapNodesPerFrame", "BVH Nodes per Frame");
+                Field(geometry, "softwareTrianglePixels", "SW Triangle Pixels");
+            Field(geometry, "softwareComputeBackend", "SW Compute Backend");
+            Field(geometry, "terrainLodDistance", "Terrain LOD");
+            Field(geometry, "positionPrecision", "Precision (bits)");
+            using (new EditorGUI.DisabledScope(!tessellation.boolValue))
+                Field(geometry, "tessellationDebug", "Tessellation Debug");
+            GRRPStyles.SubHeader("Streaming");
+            Field(geometry, "streamingMegabytesPerFrame", "Upload (MB/f)");
+            Field(geometry, "maxVisibleClusters", "Max Clusters");
+            Field(geometry, "rendererRegistrationMilliseconds", "Register Time (ms)");
+            Field(geometry, "renderersPerFrame", "Register Count");
+            GRRPStyles.SubHeader("SDF Clipmap");
+            Field(geometry, "sdfBulkUpdateInterval", "Rebuild Interval");
+            Field(geometry, "sdfClipmapPagesPerFrame", "Pages / Frame");
+            Field(geometry, "sdfClipmapCandidatesPerFrame", "Candidates / Frame");
+            Field(geometry, "sdfClipmapNodesPerFrame", "BVH Nodes / Frame");
+            EditorGUI.indentLevel--;
+        }
 
+        void DrawFoliageSection()
+        {
             GRRPStyles.Header("Foliage");
             SerializedProperty foliage = serializedObject.FindProperty("foliage");
-            Field(foliage, "triangleErrorScale", "Triangle LOD Error Scale");
-            GRRPStyles.SubHeader("Voxels");
-            Field(foliage, "voxelFoliage", "Enabled");
-            using (new EditorGUI.DisabledScope(!foliage.FindPropertyRelative("voxelFoliage").boolValue))
+            SerializedProperty voxelEnabled = foliage.FindPropertyRelative("voxelFoliage");
+            Field(foliage, "voxelFoliage", "Voxel Foliage");
+            SerializedProperty coverage = foliage.FindPropertyRelative("coverageMode");
+            SerializedProperty denoise = foliage.FindPropertyRelative("denoise");
+            SerializedProperty denoiseEnabled = denoise.FindPropertyRelative("enabled");
+
+            using (new EditorGUI.DisabledScope(!voxelEnabled.boolValue && !voxelEnabled.hasMultipleDifferentValues))
             {
-                Field(foliage, "cameraTriangleFoliageOnly", "Triangles Only in Camera");
-                Field(foliage, "voxelBrickRaster", "Voxel Brick Raster");
-                Field(foliage, "frontToBackVoxelRaster", "Front-to-Back Voxel Raster");
-                Field(foliage, "voxelPixelError", "Voxel Pixel Error");
-                Field(foliage, "voxelOcclusionCoverage", "Voxel Occlusion Coverage");
-                SerializedProperty coverage = foliage.FindPropertyRelative("coverageMode");
+                Field(foliage, "voxelPixelError", "Pixel Error");
                 Field(foliage, "coverageMode", "Coverage");
                 EditorGUI.indentLevel++;
                 Field(foliage, "coverageThreshold", "Threshold");
-                if (coverage.hasMultipleDifferentValues || (VoxelCoverageMode)coverage.enumValueIndex != VoxelCoverageMode.Opaque)
-                    Field(foliage, "jitterStrength", "Jitter Strength");
                 EditorGUI.indentLevel--;
-
-                GRRPStyles.SubHeader("Denoise");
-                SerializedProperty denoise = foliage.FindPropertyRelative("denoise");
-                Field(denoise, "enabled", "Enabled");
-                SerializedProperty denoiseEnabled = denoise.FindPropertyRelative("enabled");
-                using (new EditorGUI.DisabledScope(!denoiseEnabled.boolValue && !denoiseEnabled.hasMultipleDifferentValues))
+                Field(denoise, "enabled", "Denoise");
+                if (denoiseEnabled.boolValue || denoiseEnabled.hasMultipleDifferentValues)
                 {
-                    Field(denoise, "temporalWeight", "Temporal Weight");
-                    Field(denoise, "temporalClamp", "Temporal Color Clamp");
-                    Field(denoise, "spatialRadius", "Spatial Radius (pixels)");
-                    Field(denoise, "halfResolution", "Half Resolution");
-                    Field(denoise, "subpixelJitter", "Subpixel Jitter (pixels)");
+                    EditorGUI.indentLevel++;
                     Field(denoise, "strength", "Strength");
+                    EditorGUI.indentLevel--;
                 }
             }
 
+            if (!DrawAdvancedFoldout("Foliage"))
+                return;
+
+            EditorGUI.indentLevel++;
+            Field(foliage, "triangleErrorScale", "Triangle Error Scale");
+            using (new EditorGUI.DisabledScope(!voxelEnabled.boolValue && !voxelEnabled.hasMultipleDifferentValues))
+            {
+                Field(foliage, "cameraTriangleFoliageOnly", "Triangles in Camera");
+                Field(foliage, "voxelBrickRaster", "Brick Raster");
+                Field(foliage, "frontToBackVoxelRaster", "Front-to-Back");
+                Field(foliage, "voxelOcclusionCoverage", "Occlusion Coverage");
+                if (coverage.hasMultipleDifferentValues || (VoxelCoverageMode)coverage.enumValueIndex != VoxelCoverageMode.Opaque)
+                    Field(foliage, "jitterStrength", "Jitter");
+                using (new EditorGUI.DisabledScope(!denoiseEnabled.boolValue && !denoiseEnabled.hasMultipleDifferentValues))
+                {
+                    GRRPStyles.SubHeader("Denoise");
+                    Field(denoise, "temporalWeight", "Temporal Weight");
+                    Field(denoise, "temporalClamp", "Color Clamp");
+                    Field(denoise, "spatialRadius", "Spatial Radius");
+                    Field(denoise, "halfResolution", "Half Resolution");
+                    Field(denoise, "subpixelJitter", "Subpixel Jitter");
+                }
+            }
+            EditorGUI.indentLevel--;
+        }
+
+        void DrawShadowsSection()
+        {
             GRRPStyles.Header("Shadows");
             SerializedProperty shadows = serializedObject.FindProperty("shadows");
             Field(shadows, "enabled", "Enabled");
             using (new EditorGUI.DisabledScope(!shadows.FindPropertyRelative("enabled").boolValue))
             {
                 SerializedProperty technique = shadows.FindPropertyRelative("technique");
-                Field(shadows, "technique", "Technique");
+                Field(shadows, "technique", "Mode");
                 var selected = (ShadowTechnique)technique.enumValueIndex;
                 if (!technique.hasMultipleDifferentValues && selected == ShadowTechnique.RayTraced)
                     DrawRayTracedShadows(shadows);
                 else
                     DrawShadowMaps(shadows, technique);
             }
+        }
 
+        void DrawLocalShadowsSection()
+        {
             GRRPStyles.Header("Local Shadows");
             var local = serializedObject.FindProperty("localShadows");
             Field(local, "enabled", "Enabled");
@@ -106,68 +180,64 @@ namespace GRRP.Editor
                 if (!localFilter.hasMultipleDifferentValues && localFilterMode == LocalShadowFilter.RayTraced)
                 {
                     if (!RayTracingScene.Supported)
-                        EditorGUILayout.HelpBox("Ray traced local shadows need inline ray tracing (DXR 1.1 on Direct3D 12). Shadow maps are used as fallback.", MessageType.Info);
-                    GRRPStyles.SubHeader("Ray Tracing");
+                        EditorGUILayout.HelpBox("Ray traced local shadows require DXR 1.1 (Direct3D 12). Falling back to shadow maps.", MessageType.Info);
                     Field(local, "rayTracingMode", "Mode");
                     Field(local, "rayTracedLocalSamples", "Local Samples");
-                    Field(local, "rayTracedGlobalSamples", "Global Budget (Rays)");
-                    GRRPStyles.SubHeader("Denoise");
-                    Field(local, "rayTracedDenoiseIterations", "Shadow Spatial Iterations");
-                    Field(local, "rayTracedSpecDenoiseIterations", "Specular Spatial Iterations");
-                    Field(local, "rayTracedTemporalWeight", "Temporal Weight");
-                    Field(local, "rayTracedTemporalClamp", "Temporal Clamp");
-                    Field(local, "rayTracedResolution", "Trace Resolution");
+                    Field(local, "rayTracedGlobalSamples", "Global Budget");
+                    Field(local, "rayTracedResolution", "Resolution");
+                    if (DrawAdvancedFoldout("LocalShadowsRT"))
+                    {
+                        EditorGUI.indentLevel++;
+                        Field(local, "rayTracedDenoiseIterations", "Shadow Denoise");
+                        Field(local, "rayTracedSpecDenoiseIterations", "Spec Denoise");
+                        Field(local, "rayTracedTemporalWeight", "Temporal Weight");
+                        Field(local, "rayTracedTemporalClamp", "Temporal Clamp");
+                        EditorGUI.indentLevel--;
+                    }
                 }
                 else
                 {
                     Field(local, "atlasSize", "Atlas Size");
-                    Field(local, "maxShadowedLights", "Maximum Shadowed Lights");
-                    Field(local, "depthBias", "Depth Bias");
-                    Field(local, "normalBias", "Normal Bias");
-                    if (localFilterMode == LocalShadowFilter.PCSS)
+                    Field(local, "maxShadowedLights", "Max Lights");
+                    if (localFilterMode != LocalShadowFilter.PCSS)
+                        Field(local, "pcfBlurRadius", "Blur Radius");
+                    if (DrawAdvancedFoldout("LocalShadows"))
                     {
-                        Field(local, "blockerSamples", "Blocker Samples");
-                        Field(local, "maxFilterRadius", "Maximum Penumbra (texels)");
-                        Field(local, "penumbraOffset", "Penumbra Offset (m)");
-                        Field(local, "pcssTemporalAccumulation", "Temporal Accumulation");
-                        if (local.FindPropertyRelative("pcssTemporalAccumulation").boolValue)
-                            Field(local, "pcssHistoryWeight", "History Weight");
+                        EditorGUI.indentLevel++;
+                        Field(local, "depthBias", "Depth Bias");
+                        Field(local, "normalBias", "Normal Bias");
+                        if (localFilterMode == LocalShadowFilter.PCSS)
+                        {
+                            Field(local, "blockerSamples", "Blocker Samples");
+                            Field(local, "maxFilterRadius", "Max Penumbra");
+                            Field(local, "penumbraOffset", "Penumbra Offset");
+                            Field(local, "pcssTemporalAccumulation", "Temporal Accum.");
+                            if (local.FindPropertyRelative("pcssTemporalAccumulation").boolValue)
+                                Field(local, "pcssHistoryWeight", "History Weight");
+                        }
+                        Field(local, "filterSamples", "Filter Samples");
+                        EditorGUI.indentLevel--;
                     }
-                    else
-                        Field(local, "pcfBlurRadius", "Blur Radius (texels)");
-                    Field(local, "filterSamples", "Filter Samples");
                 }
             }
+        }
 
+        void DrawRayTracingSection()
+        {
             GRRPStyles.Header("Ray Tracing");
             SerializedProperty rayTracing = serializedObject.FindProperty("rayTracing");
             if (!RayTracingScene.Supported)
-                EditorGUILayout.HelpBox("This device does not support hardware ray tracing (Direct3D 12 DXR 1.1/1.2). Ray traced effects use their software fallback.", MessageType.Info);
-            Field(rayTracing, "backend", "Ray Tracing Engine");
-            SerializedProperty rtBackendProp = rayTracing.FindPropertyRelative("backend");
-            if (rtBackendProp != null && !rtBackendProp.hasMultipleDifferentValues && (RayTracingBackend)rtBackendProp.enumValueIndex == RayTracingBackend.NativeDXR)
-            {
-                EditorGUI.indentLevel++;
-                Field(rayTracing, "shaderExecutionReordering", "Execution Reordering");
-                Field(rayTracing, "compactStaticBlas", "Compact Static BLAS");
-                Field(rayTracing, "allowRefit", "Incremental BVH Refit");
-                EditorGUI.indentLevel--;
-                SerializedProperty serProp = rayTracing.FindPropertyRelative("shaderExecutionReordering");
-                DrawNativeRayTracingStatus(serProp == null || serProp.boolValue);
-            }
-            Field(rayTracing, "geometryMode", "Geometry Source");
+                EditorGUILayout.HelpBox("Hardware ray tracing (DXR 1.1/1.2) is unavailable on this device.", MessageType.Info);
+            Field(rayTracing, "backend", "Backend");
+            Field(rayTracing, "geometryMode", "Geometry");
             var rtGeometryMode = (RayTracingGeometryMode)rayTracing.FindPropertyRelative("geometryMode").enumValueIndex;
             RayTracingScene scene = GRRPPipeline.Current?.ExistingWorld?.RayTracing;
             if (rtGeometryMode == RayTracingGeometryMode.Proxies)
             {
-                Field(rayTracing, "proxyMinTriangles", "Keep Original Below");
-                Field(rayTracing, "proxyCurveExponent", "Simplification Curve");
-                Field(rayTracing, "proxyTriangleBudget", "Max Proxy Triangles");
-                DrawRayTracingProxyCurve(((GRRPAsset)target).RayTracing);
-                Field(rayTracing, "autoBake", "Bake Automatically");
+                Field(rayTracing, "autoBake", "Auto Bake");
                 if (scene != null && scene.InstanceCount > 0)
-                    EditorGUILayout.LabelField("Scene", $"{scene.InstanceCount} instances, {scene.GeometryCount} geometries, {scene.MissingCount} waiting for bake");
-                if (GUILayout.Button("Rebake Ray Tracing Proxies", GUILayout.Height(22f)))
+                    EditorGUILayout.LabelField("Scene", $"{scene.InstanceCount} instances, {scene.GeometryCount} meshes, {scene.MissingCount} unbaked");
+                if (GUILayout.Button("Rebake Proxies", GUILayout.Height(22f)))
                     RayTracingGeometryBaker.BakeOpenScenes();
             }
             else
@@ -179,44 +249,64 @@ namespace GRRP.Editor
                         : $"{scene.InstanceCount} instances, {scene.GeometryCount} meshes";
                     EditorGUILayout.LabelField("Scene", status);
                 }
-                if (scene != null && GUILayout.Button("Rebuild Ray Tracing BVH", GUILayout.Height(22f)))
+                if (scene != null && GUILayout.Button("Rebuild BVH", GUILayout.Height(22f)))
                     scene.Invalidate();
             }
 
+            if (!DrawAdvancedFoldout("RayTracing"))
+                return;
+
+            EditorGUI.indentLevel++;
+            SerializedProperty rtBackendProp = rayTracing.FindPropertyRelative("backend");
+            if (rtBackendProp != null && !rtBackendProp.hasMultipleDifferentValues && (RayTracingBackend)rtBackendProp.enumValueIndex == RayTracingBackend.NativeDXR)
+            {
+                Field(rayTracing, "shaderExecutionReordering", "Execution Reorder");
+                Field(rayTracing, "compactStaticBlas", "Compact BLAS");
+                Field(rayTracing, "allowRefit", "BVH Refit");
+                SerializedProperty serProp = rayTracing.FindPropertyRelative("shaderExecutionReordering");
+                DrawNativeRayTracingStatus(serProp == null || serProp.boolValue);
+            }
+            if (rtGeometryMode == RayTracingGeometryMode.Proxies)
+            {
+                GRRPStyles.SubHeader("Proxy Curve");
+                Field(rayTracing, "proxyMinTriangles", "Keep Below");
+                Field(rayTracing, "proxyCurveExponent", "Curve");
+                Field(rayTracing, "proxyTriangleBudget", "Max Triangles");
+                DrawRayTracingProxyCurve(((GRRPAsset)target).RayTracing);
+            }
+            EditorGUI.indentLevel--;
+        }
+
+        void DrawQualitySection()
+        {
             GRRPStyles.Header("Quality");
             SerializedProperty quality = serializedObject.FindProperty("quality");
             Field(quality, "renderScale", "Render Scale");
-            Field(quality, "maxPunctualLights", "Max Punctual Lights");
+            Field(quality, "maxPunctualLights", "Max Lights");
+        }
 
+        void DrawDefaultsSection()
+        {
             GRRPStyles.Header("Defaults");
             EditorGUILayout.PropertyField(serializedObject.FindProperty("defaultVolumeProfile"), new GUIContent("Volume Profile"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("defaultMaterialOverride"), new GUIContent("Material"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("defaultTerrainMaterialOverride"), new GUIContent("Terrain Material"));
+        }
 
+        void DrawDebugSection()
+        {
             GRRPStyles.Header("Debug");
             SerializedProperty debugView = serializedObject.FindProperty("debugView");
-            EditorGUILayout.PropertyField(debugView, new GUIContent("Debug View"));
+            EditorGUILayout.PropertyField(debugView, new GUIContent("View"));
             var view = (GRRPDebugView)debugView.enumValueIndex;
             if ((view == GRRPDebugView.BVHNormals || view == GRRPDebugView.BVHAlbedo) && !RayTracingScene.Supported)
-                EditorGUILayout.HelpBox("BVH views require hardware ray tracing (Direct3D 12 DXR 1.1/1.2).", MessageType.Info);
+                EditorGUILayout.HelpBox("BVH views require hardware ray tracing (DXR 1.1/1.2).", MessageType.Info);
             if (debugView.hasMultipleDifferentValues || view == GRRPDebugView.Triangles)
             {
                 EditorGUI.indentLevel++;
                 SerializedProperty mode = serializedObject.FindProperty("triangleDebugMode");
                 EditorGUILayout.PropertyField(mode, new GUIContent("Shading", mode.tooltip));
                 EditorGUI.indentLevel--;
-            }
-            serializedObject.ApplyModifiedProperties();
-
-            EditorGUILayout.Space(6f);
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                if (GUILayout.Button("Bake Scene Geometry", GUILayout.Height(24f)))
-                    GeometryBaker.BakeScene();
-                if (GUILayout.Button("Clear Cache", GUILayout.Height(24f)))
-                    GeometryBaker.ClearCache();
-                if (GUILayout.Button("Stats", GUILayout.Height(24f)))
-                    GRRPStatsWindow.Open();
             }
         }
 
@@ -265,44 +355,66 @@ namespace GRRP.Editor
         static void DrawRayTracedShadows(SerializedProperty shadows)
         {
             if (!RayTracingScene.Supported)
-                EditorGUILayout.HelpBox("Ray traced shadows need inline ray tracing. This device uses Virtual Shadow Maps instead.", MessageType.Info);
-            GRRPStyles.SubHeader("Rays");
-            Field(shadows, "rayTracedSamples", "Rays per Pixel");
-            Field(shadows, "rayTracedDistance", "Max Ray Distance");
-            Field(shadows, "sunAngularRadius", "Sun Angular Radius");
-            GRRPStyles.SubHeader("Denoise");
-            Field(shadows, "maxDenoiseRadius", "Max Denoise Radius (pixels)");
-            Field(shadows, "filterTemporalWeight", "Temporal Weight");
-            Field(shadows, "filterTemporalClamp", "Temporal Clamp");
-            Field(shadows, "filterHalfResolution", "Half Resolution");
+                EditorGUILayout.HelpBox("Ray traced shadows require DXR 1.1. Falling back to Virtual Shadow Maps.", MessageType.Info);
+            Field(shadows, "rayTracedSamples", "Samples");
+            Field(shadows, "rayTracedDistance", "Distance");
+            Field(shadows, "sunAngularRadius", "Sun Radius");
+            if (DrawAdvancedFoldout("ShadowsRT"))
+            {
+                EditorGUI.indentLevel++;
+                Field(shadows, "maxDenoiseRadius", "Denoise Radius");
+                Field(shadows, "filterTemporalWeight", "Temporal Weight");
+                Field(shadows, "filterTemporalClamp", "Temporal Clamp");
+                Field(shadows, "filterHalfResolution", "Half Resolution");
+                EditorGUI.indentLevel--;
+            }
         }
 
         static void DrawShadowMaps(SerializedProperty shadows, SerializedProperty technique)
         {
-            Field(shadows, "maxDistance", "Max Distance");
+            Field(shadows, "maxDistance", "Distance");
             SerializedProperty filter = shadows.FindPropertyRelative("filter");
             bool virtualMaps = (ShadowTechnique)technique.enumValueIndex == ShadowTechnique.VirtualShadowMaps;
             if (virtualMaps)
-                EditorGUILayout.PropertyField(filter);
+                EditorGUILayout.PropertyField(filter, new GUIContent("Filter", filter.tooltip));
             else
                 filter.enumValueIndex = EditorGUILayout.Popup("Filter", Mathf.Min(filter.enumValueIndex, 1), s_CascadeFilters);
-            if (filter.enumValueIndex != (int)ShadowFilter.PCF)
+
+            bool soft = filter.enumValueIndex != (int)ShadowFilter.PCF;
+            bool smrt = virtualMaps && filter.enumValueIndex == (int)ShadowFilter.SMRT;
+
+            if (soft)
+                Field(shadows, "sunAngularRadius", "Sun Radius");
+            if (smrt)
+                Field(shadows, "smrtRays", "Rays");
+
+            if (technique.hasMultipleDifferentValues || virtualMaps)
+                Field(shadows, "virtualPagePool", "Page Pool");
+            else
             {
-                GRRPStyles.SubHeader("Soft Shadow Filter");
-                Field(shadows, "sunAngularRadius", "Sun Angular Radius");
-                Field(shadows, "blockerSearchRadius", "Blocker Search (texels)");
+                Field(shadows, "resolution", "Resolution");
+                Field(shadows, "cascadeCount", "Cascades");
+                CascadeSplitGUI.Draw(shadows.FindPropertyRelative("cascadeSplits"), shadows.FindPropertyRelative("cascadeCount").intValue, shadows.FindPropertyRelative("maxDistance").floatValue);
+            }
+
+            if (!DrawAdvancedFoldout("Shadows"))
+                return;
+
+            EditorGUI.indentLevel++;
+            if (soft)
+            {
+                GRRPStyles.SubHeader("Soft Shadows");
+                Field(shadows, "blockerSearchRadius", "Blocker Search");
                 Field(shadows, "blockerSamples", "Blocker Samples");
-                Field(shadows, "maxPenumbra", "Max Penumbra (texels)");
-                bool smrt = virtualMaps && filter.enumValueIndex == (int)ShadowFilter.SMRT;
-                Field(shadows, "penumbraOffset", smrt ? "Penumbra Offset (m, PCSS Fallback)" : "Penumbra Offset (m)");
-                Field(shadows, "penumbraSamples", smrt ? "Penumbra Samples (PCSS Fallback)" : "Penumbra Samples");
+                Field(shadows, "maxPenumbra", "Max Penumbra");
+                Field(shadows, "penumbraOffset", smrt ? "Penumbra Offset (PCSS)" : "Penumbra Offset");
+                Field(shadows, "penumbraSamples", smrt ? "Penumbra Samples (PCSS)" : "Penumbra Samples");
                 if (smrt)
                 {
-                    Field(shadows, "smrtRays", "Rays");
-                    Field(shadows, "smrtSteps", "Samples per Ray");
-                    Field(shadows, "smrtGapFill", "Gap Filling");
+                    Field(shadows, "smrtSteps", "Steps");
+                    Field(shadows, "smrtGapFill", "Gap Fill");
                 }
-                Field(shadows, "maxDenoiseRadius", "Max Denoise Radius (pixels)");
+                Field(shadows, "maxDenoiseRadius", "Denoise Radius");
                 Field(shadows, "filterTemporalWeight", "Temporal Weight");
                 Field(shadows, "filterTemporalClamp", "Temporal Clamp");
                 Field(shadows, "filterHalfResolution", "Half Resolution");
@@ -310,27 +422,27 @@ namespace GRRP.Editor
             if (technique.hasMultipleDifferentValues || virtualMaps)
             {
                 GRRPStyles.SubHeader("Virtual Shadow Maps");
-                Field(shadows, "virtualPagePool", "Physical Pages");
                 Field(shadows, "virtualResolutionBias", "Resolution Bias");
-                Field(shadows, "virtualWpoDistance", "WPO Distance");
-                Field(shadows, "virtualWpoInterval", "WPO Update Interval");
+                Field(shadows, "virtualWpoDistance", "Wind Update Distance");
+                Field(shadows, "virtualWpoInterval", "Wind Update Interval");
                 GRRPStyles.SubHeader("Cascade Fallback");
+                Field(shadows, "resolution", "Resolution");
+                Field(shadows, "cascadeCount", "Cascades");
+                CascadeSplitGUI.Draw(shadows.FindPropertyRelative("cascadeSplits"), shadows.FindPropertyRelative("cascadeCount").intValue, shadows.FindPropertyRelative("maxDistance").floatValue);
             }
-            Field(shadows, "resolution", "Resolution");
-            Field(shadows, "cascadeCount", "Cascade Count");
             Field(shadows, "cascadeFit", "Cascade Fit");
             if ((ShadowCascadeFit)shadows.FindPropertyRelative("cascadeFit").enumValueIndex == ShadowCascadeFit.ViewFrustum)
             {
                 EditorGUI.indentLevel++;
-                Field(shadows, "staggerFarCascades", "Stagger Far Cascades");
+                Field(shadows, "staggerFarCascades", "Stagger Far");
                 EditorGUI.indentLevel--;
             }
-            CascadeSplitGUI.Draw(shadows.FindPropertyRelative("cascadeSplits"), shadows.FindPropertyRelative("cascadeCount").intValue, shadows.FindPropertyRelative("maxDistance").floatValue);
             GRRPStyles.SubHeader("Bias");
             Field(shadows, "depthBias", "Depth Bias");
             Field(shadows, "normalBias", "Normal Bias");
             Field(shadows, "casterExtent", "Caster Extent");
-            Field(shadows, "lodBias", "Cluster LOD Bias");
+            Field(shadows, "lodBias", "LOD Bias");
+            EditorGUI.indentLevel--;
         }
 
         static void Field(SerializedProperty parent, string name, string label)
@@ -409,6 +521,7 @@ namespace GRRP.Editor
     {
         static GUIStyle s_Header;
         static GUIStyle s_SubHeader;
+        static GUIStyle s_AdvancedFoldout;
 
         static Color Accent => EditorGUIUtility.isProSkin ? new Color(0.36f, 0.62f, 0.95f) : new Color(0.16f, 0.42f, 0.8f);
 
@@ -429,6 +542,17 @@ namespace GRRP.Editor
             s_SubHeader ??= new GUIStyle(EditorStyles.miniBoldLabel) { normal = { textColor = EditorGUIUtility.isProSkin ? new Color(0.7f, 0.7f, 0.7f) : new Color(0.35f, 0.35f, 0.35f) } };
             EditorGUILayout.Space(2f);
             EditorGUILayout.LabelField(title.ToUpperInvariant(), s_SubHeader);
+        }
+
+        public static bool AdvancedFoldout(bool expanded)
+        {
+            s_AdvancedFoldout ??= new GUIStyle(EditorStyles.foldout)
+            {
+                fontSize = 11,
+                normal = { textColor = EditorGUIUtility.isProSkin ? new Color(0.68f, 0.68f, 0.68f) : new Color(0.35f, 0.35f, 0.35f) }
+            };
+            EditorGUILayout.Space(1f);
+            return EditorGUILayout.Foldout(expanded, "Advanced", true, s_AdvancedFoldout);
         }
     }
 

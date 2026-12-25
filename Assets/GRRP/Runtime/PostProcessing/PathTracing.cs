@@ -115,12 +115,6 @@ namespace GRRP
         [Tooltip("Suppresses isolated single-sample fireflies against the geometry-consistent 3x3 neighborhood before temporal accumulation.")]
         public BoolParameter fireflySuppression = new BoolParameter(true);
 
-        [Tooltip("Runs an NRD-style sparse bilateral pre-filter on freshly disoccluded pixels with low history length before À-Trous filtering.")]
-        public BoolParameter historyFix = new BoolParameter(true);
-
-        [Tooltip("Maximum accumulated frame count below which History Fix sparse pre-filtering is applied.")]
-        public NoInterpClampedIntParameter historyFixFrames = new NoInterpClampedIntParameter(4, 1, 8);
-
         [Tooltip("Number of multi-scale À-Trous spatial filter passes over demodulated diffuse and specular lighting. Zero disables spatial filtering.")]
         public NoInterpClampedIntParameter spatialIterations = new NoInterpClampedIntParameter(5, 0, 8);
 

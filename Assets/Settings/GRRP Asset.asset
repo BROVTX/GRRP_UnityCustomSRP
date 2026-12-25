@@ -14,9 +14,9 @@ MonoBehaviour:
   m_EditorClassIdentifier: GRRP.Runtime::GRRP.GRRPAsset
   geometry:
     pixelError: 2
-    pagePoolMegabytes: 768
+    pagePoolMegabytes: 512
     streamingMegabytesPerFrame: 24
-    maxVisibleClusters: 4194304
+    maxVisibleClusters: 1048576
     rendererRegistrationMilliseconds: 4
     renderersPerFrame: 4096
     sdfBulkUpdateInterval: 4
@@ -24,14 +24,14 @@ MonoBehaviour:
     sdfClipmapCandidatesPerFrame: 8192
     sdfClipmapNodesPerFrame: 65536
     tessellation: 0
-    tessellationDebug: 1
+    tessellationDebug: 0
     tessellationShadows: 1
     tessellationEdgePixels: 4
     occlusionCulling: 1
     impostorPixelSize: 12
     positionPrecision: 14
     terrainLodDistance: 3
-    rasterBackend: 1
+    rasterBackend: 0
     softwareRaster: 0
     softwareComputeBackend: 0
     softwareTrianglePixels: 2
@@ -43,9 +43,9 @@ MonoBehaviour:
     voxelBrickRaster: 0
     frontToBackVoxelRaster: 1
     voxelPixelError: 2
-    coverageMode: 2
-    coverageThreshold: 0.35
-    jitterStrength: 0.5
+    coverageMode: 1
+    coverageThreshold: 0.5
+    jitterStrength: 1
     voxelOcclusionCoverage: 0.67
     voxelOcclusionCulling: 1
     denoise:
@@ -61,11 +61,11 @@ MonoBehaviour:
     technique: 1
     filter: 1
     sunAngularRadius: 0.27
-    blockerSearchRadius: 24
-    blockerSamples: 7
-    maxPenumbra: 32
+    blockerSearchRadius: 10
+    blockerSamples: 8
+    maxPenumbra: 16
     penumbraOffset: 0
-    penumbraSamples: 3
+    penumbraSamples: 8
     smrtRays: 1
     smrtSteps: 1
     smrtGapFill: 1
@@ -80,11 +80,11 @@ MonoBehaviour:
     virtualWpoDistance: 20
     virtualWpoInterval: 4
     cascadeCount: 4
-    resolution: 1024
-    maxDistance: 1000
-    cascadeSplits: {x: 0.02, y: 0.06, z: 0.18}
-    depthBias: 4
-    normalBias: 0.1
+    resolution: 2048
+    maxDistance: 500
+    cascadeSplits: {x: 0.04, y: 0.12, z: 0.36}
+    depthBias: 1
+    normalBias: 1
     casterExtent: 250
     cascadeFit: 1
     staggerFarCascades: 1
@@ -120,8 +120,8 @@ MonoBehaviour:
     allowRefit: 1
     geometryMode: 0
     proxyMinTriangles: 1000
-    proxyCurveExponent: 0.65
-    proxyTriangleBudget: 250000
+    proxyCurveExponent: 0.45
+    proxyTriangleBudget: 24000
     autoBake: 1
   quality:
     renderScale: 1

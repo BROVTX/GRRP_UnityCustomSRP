@@ -73,94 +73,109 @@ namespace GRRP.Editor
             m_DebugExposure = Unpack(o.Find(x => x.debugExposure));
         }
 
+        static bool AdvancedFoldout()
+        {
+            const string key = "GRRP.GIEditor.Advanced";
+            bool expanded = SessionState.GetBool(key, false);
+            EditorGUI.BeginChangeCheck();
+            expanded = GRRPStyles.AdvancedFoldout(expanded);
+            if (EditorGUI.EndChangeCheck())
+                SessionState.SetBool(key, expanded);
+            return expanded;
+        }
+
         public override void OnInspectorGUI()
         {
             PropertyField(m_Enabled);
             PropertyField(m_Intensity);
-            PropertyField(m_Sun, new GUIContent("Indirect Sun Intensity"));
-            PropertyField(m_Sky, new GUIContent("Indirect Sky Intensity"));
             PropertyField(m_Tracing);
             bool hardware = (GlobalIlluminationTracing)m_Tracing.value.enumValueIndex == GlobalIlluminationTracing.Hardware;
             bool directHardware = false;
             if (hardware)
             {
                 if (!RayTracingScene.Supported)
-                    EditorGUILayout.HelpBox("This device does not support inline ray tracing. Software tracing is used.", MessageType.Info);
-                PropertyField(m_HardwareMode, new GUIContent("Hardware Mode"));
+                    EditorGUILayout.HelpBox("Inline ray tracing is unavailable on this device. Using software tracing.", MessageType.Info);
+                PropertyField(m_HardwareMode, new GUIContent("Mode"));
                 directHardware = (GlobalIlluminationHardwareMode)m_HardwareMode.value.enumValueIndex == GlobalIlluminationHardwareMode.Direct;
             }
 
-            EditorGUILayout.Space();
             if (hardware && directHardware)
             {
-                EditorGUILayout.LabelField("Hardware Direct RTGI", EditorStyles.miniLabel);
                 PropertyField(m_DirectPixelSpacing, new GUIContent("Sample Spacing"));
-                PropertyField(m_DirectRaysPerPixel, new GUIContent("Rays per Sample"));
+                PropertyField(m_DirectRaysPerPixel, new GUIContent("Rays / Sample"));
                 PropertyField(m_RayLength, new GUIContent("Ray Length"));
-                PropertyField(m_ScreenTraceDistance, new GUIContent("Screen Trace Distance"));
             }
             else if (hardware)
             {
-                EditorGUILayout.LabelField("Hardware Rays", EditorStyles.miniLabel);
-                PropertyField(m_RayTracedRays, new GUIContent("Rays per Direction"));
+                PropertyField(m_RayTracedRays, new GUIContent("Rays / Direction"));
                 PropertyField(m_RayLength, new GUIContent("Ray Length"));
-                PropertyField(m_ScreenTraceDistance, new GUIContent("Screen Trace Distance"));
                 PropertyField(m_TraceDistance, new GUIContent("Bounce Distance"));
             }
             else
             {
-                EditorGUILayout.LabelField("Distance Fields", EditorStyles.miniLabel);
-                PropertyField(m_Rays, new GUIContent("Rays per Direction"));
-                PropertyField(m_TraceDistance);
-                PropertyField(m_MeshTraceDistance);
-                PropertyField(m_ScreenTraceDistance);
-                PropertyField(m_SceneRadius);
-                PropertyField(m_FarField, new GUIContent("Far Field Distance"));
+                PropertyField(m_Rays, new GUIContent("Rays / Direction"));
+                PropertyField(m_TraceDistance, new GUIContent("Trace Distance"));
+                PropertyField(m_SceneRadius, new GUIContent("Scene Radius"));
             }
 
-            EditorGUILayout.Space();
-            if (directHardware)
+            if (AdvancedFoldout())
             {
-                EditorGUILayout.LabelField("Caches & Shading", EditorStyles.miniLabel);
-                PropertyField(m_DirectionalSH, new GUIContent("Directional SH (Normal Maps)"));
-                PropertyField(m_SurfaceCache);
-                PropertyField(m_IrradianceCache);
-                if (m_IrradianceCache.value.boolValue)
-                    PropertyField(m_IrradianceCacheCellSize);
-            }
-            else
-            {
-                EditorGUILayout.LabelField("Screen Probes & Radiance Cache", EditorStyles.miniLabel);
-                PropertyField(m_PixelSpacing);
-                PropertyField(m_DirectionalSH, new GUIContent("Directional SH (Normal Maps)"));
-                PropertyField(m_RadianceCache, new GUIContent("World-Space Radiance Cache"));
-                if (m_RadianceCache.value.boolValue)
+                EditorGUI.indentLevel++;
+                PropertyField(m_Sun, new GUIContent("Sun Intensity"));
+                PropertyField(m_Sky, new GUIContent("Sky Intensity"));
+                PropertyField(m_ScreenTraceDistance, new GUIContent("Screen Trace"));
+                if (!hardware)
                 {
-                    PropertyField(m_RadianceCacheCellSize, new GUIContent("Radiance Cache Cell Size"));
-                    PropertyField(m_RadianceCacheStartDistance, new GUIContent("Radiance Cache Handoff Distance"));
-                    PropertyField(m_RadianceCacheUpdateBudget, new GUIContent("Radiance Cache Update Budget"));
+                    PropertyField(m_MeshTraceDistance, new GUIContent("Mesh Trace"));
+                    PropertyField(m_FarField, new GUIContent("Far Field"));
                 }
-                PropertyField(m_SurfaceCache);
-                PropertyField(m_IrradianceCache);
+
+                EditorGUILayout.Space(2f);
+                EditorGUILayout.LabelField("Caches", EditorStyles.miniBoldLabel);
+                if (!directHardware)
+                    PropertyField(m_PixelSpacing, new GUIContent("Pixel Spacing"));
+                PropertyField(m_DirectionalSH, new GUIContent("Directional SH"));
+                if (!directHardware)
+                {
+                    PropertyField(m_RadianceCache, new GUIContent("Radiance Cache"));
+                    if (m_RadianceCache.value.boolValue)
+                    {
+                        EditorGUI.indentLevel++;
+                        PropertyField(m_RadianceCacheCellSize, new GUIContent("Cell Size"));
+                        PropertyField(m_RadianceCacheStartDistance, new GUIContent("Start Distance"));
+                        PropertyField(m_RadianceCacheUpdateBudget, new GUIContent("Update Budget"));
+                        EditorGUI.indentLevel--;
+                    }
+                }
+                PropertyField(m_SurfaceCache, new GUIContent("Surface Cache"));
+                PropertyField(m_IrradianceCache, new GUIContent("Irradiance Cache"));
                 if (m_IrradianceCache.value.boolValue)
-                    PropertyField(m_IrradianceCacheCellSize);
-                PropertyField(m_RayMissFallback);
-                PropertyField(m_RayMissBrightness);
+                {
+                    EditorGUI.indentLevel++;
+                    PropertyField(m_IrradianceCacheCellSize, new GUIContent("Cell Size"));
+                    EditorGUI.indentLevel--;
+                }
+                if (!directHardware)
+                {
+                    PropertyField(m_RayMissFallback, new GUIContent("Miss Fallback"));
+                    PropertyField(m_RayMissBrightness, new GUIContent("Miss Brightness"));
+                }
+
+                EditorGUILayout.Space(2f);
+                EditorGUILayout.LabelField("Denoise", EditorStyles.miniBoldLabel);
+                PropertyField(m_TemporalWeight, new GUIContent("Temporal Weight"));
+                PropertyField(m_TemporalClamp, new GUIContent("Temporal Clamp"));
+                PropertyField(m_RelaxedHistoryTolerance, new GUIContent("Relax Tolerance"));
+                PropertyField(m_RelaxedHistoryFrames, new GUIContent("Relax Frames"));
+                PropertyField(m_ProbeJitter, new GUIContent("Probe Jitter"));
+                PropertyField(m_FilterRadius, new GUIContent("Filter Radius"));
+                EditorGUI.indentLevel--;
             }
 
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Denoise", EditorStyles.miniLabel);
-            PropertyField(m_TemporalWeight);
-            PropertyField(m_TemporalClamp);
-            PropertyField(m_RelaxedHistoryTolerance);
-            PropertyField(m_RelaxedHistoryFrames);
-            PropertyField(m_ProbeJitter);
-            PropertyField(m_FilterRadius);
-
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Debug", EditorStyles.miniLabel);
+            EditorGUILayout.Space(2f);
             DebugViewField(hardware ? s_HardwareViews : s_SoftwareViews);
-            PropertyField(m_DebugExposure);
+            if ((GlobalIlluminationDebug)m_DebugView.value.enumValueIndex != GlobalIlluminationDebug.None)
+                PropertyField(m_DebugExposure, new GUIContent("Exposure"));
         }
 
         void DebugViewField(GlobalIlluminationDebug[] views)

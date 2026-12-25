@@ -54,10 +54,10 @@ namespace GRRP
     public sealed class GeometrySettings
     {
         [Tooltip("Maximum screen-space geometric error in pixels before a finer triangle cluster level is selected.")]
-        [Range(0.25f, 8f)] public float pixelError = 1f;
+        [Range(0.25f, 8f)] public float pixelError = 2f;
         internal float TrianglePixelError => Mathf.Max(0.25f, pixelError);
         [Tooltip("GPU memory reserved for streamed cluster pages.")]
-        [Range(64, 4096)] public int pagePoolMegabytes = 256;
+        [Range(64, 4096)] public int pagePoolMegabytes = 512;
         [Tooltip("Upper bound for page uploads per frame.")]
         [Range(1, 128)] public int streamingMegabytesPerFrame = 24;
         [Tooltip("Capacity of each visible cluster list.")]
@@ -87,18 +87,18 @@ namespace GRRP
         internal int ClipmapCandidates => sdfClipmapCandidatesPerFrame > 0 ? sdfClipmapCandidatesPerFrame : kDefaultClipmapCandidates;
         internal int ClipmapNodes => sdfClipmapNodesPerFrame > 0 ? sdfClipmapNodesPerFrame : kDefaultClipmapNodes;
         [Tooltip("Allow cluster tessellation for materials that enable it.")]
-        public bool tessellation = true;
+        public bool tessellation;
         [Tooltip("Show microtriangles and count tessellated fragments in the geometry debug views.")]
         public bool tessellationDebug;
         [Tooltip("Cast shadows from displaced geometry. When disabled, base clusters cast ordinary shadows.")]
-        public bool tessellationShadows;
+        public bool tessellationShadows = true;
         [Tooltip("Target screen-space edge length for tessellated cluster geometry.")]
-        [Range(0.75f, 8f)] public float tessellationEdgePixels = 1f;
+        [Range(0.75f, 8f)] public float tessellationEdgePixels = 4f;
         internal float TessellationEdgePixels => tessellationEdgePixels > 0f ? Mathf.Clamp(tessellationEdgePixels, 0.75f, 8f) : 1f;
         public bool occlusionCulling = true;
         [Tooltip("Maximum projected diameter in render pixels for baked material impostors in camera views. Zero disables this LOD.")]
         [FormerlySerializedAs("impostorPixels")]
-        [Range(0f, 48f)] public float impostorPixelSize;
+        [Range(0f, 48f)] public float impostorPixelSize = 12f;
         [Tooltip("Position quantization of cooked geometry, in bits across the largest mesh dimension. 14 bits keeps sub-millimeter precision on a 10 m tree. Changing it rebakes geometry.")]
         [Range(10, 16)] public int positionPrecision = 14;
         [Tooltip("Distance multiplier for terrain patch LOD ranges.")]
@@ -151,10 +151,10 @@ namespace GRRP
         [Tooltip("Traces occupied 4x4x4 voxel bricks in the camera software rasterizer. Sparse or near-clipped clusters use splats.")]
         public bool voxelBrickRaster;
         [Tooltip("Splits software voxel depth work into near and far bins. The near bin writes depth before the far bin is dispatched.")]
-        public bool frontToBackVoxelRaster;
+        public bool frontToBackVoxelRaster = true;
         [Tooltip("Maximum projected voxel edge in pixels. The coarsest suitable voxel level is used once this threshold is met.")]
         [FormerlySerializedAs("voxelPixelSize")]
-        [Range(0.25f, 8f)] public float voxelPixelError = 1f;
+        [Range(0.25f, 8f)] public float voxelPixelError = 2f;
         internal float VoxelPixelError => Mathf.Max(0.25f, voxelPixelError);
         [Tooltip("How partially covered voxels are drawn. Opaque keeps voxels above the threshold and is fully stable. Dithered uses a fixed per-voxel pattern that preserves density without temporal noise. Stochastic re-randomizes every frame: smoothest under temporal anti-aliasing but noisy.")]
         public VoxelCoverageMode coverageMode = VoxelCoverageMode.Dithered;
@@ -190,7 +190,7 @@ namespace GRRP
         public bool enabled = true;
         [Tooltip("Virtual Shadow Maps render the sun into a 16K clipmap per level, allocating 128x128 pages only where visible pixels need them, so shadow texels match screen pixels at every distance. Pages are cached across frames and re-rendered only where casters change. Cascaded Shadow Maps are used as a fallback when mesh shaders are unavailable or non-cluster renderers cast shadows.")]
         public ShadowTechnique technique = ShadowTechnique.VirtualShadowMaps;
-        public ShadowFilter filter = ShadowFilter.PCF;
+        public ShadowFilter filter = ShadowFilter.PCSS;
         [Range(0f, 2f)] public float sunAngularRadius = 0.27f;
         [Range(1f, 24f)] public float blockerSearchRadius = 10f;
         [Tooltip("Stochastic blocker samples around the receiver. The center is checked separately to preserve contact shadows.")]
@@ -199,7 +199,7 @@ namespace GRRP
         [Tooltip("Distance in meters from the blocker before PCSS penumbra starts to blur. Also used when SMRT falls back to cascades.")]
         [Range(0f, 5f)] public float penumbraOffset = 0f;
         [Tooltip("Stochastic PCSS filter samples. Also used when SMRT falls back to cascades.")]
-        [Range(1, 32)] public int penumbraSamples = 12;
+        [Range(1, 32)] public int penumbraSamples = 8;
         [Range(1, 8)] public int smrtRays = 4;
         [Range(1, 12)] public int smrtSteps = 6;
         [Tooltip("Closes light leaks where blockers at different depths overlap. At zero, the additional depth checks are disabled.")]
@@ -222,10 +222,10 @@ namespace GRRP
         [Range(1, 8)] public int virtualWpoInterval = 4;
         [Range(1, 4)] public int cascadeCount = 4;
         public ShadowResolution resolution = ShadowResolution._2048;
-        [Min(1f)] public float maxDistance = 150f;
-        public Vector3 cascadeSplits = new Vector3(0.067f, 0.2f, 0.467f);
+        [Min(1f)] public float maxDistance = 500f;
+        public Vector3 cascadeSplits = new Vector3(0.04f, 0.12f, 0.36f);
         [Range(0f, 4f)] public float depthBias = 1f;
-        [Range(0f, 4f)] public float normalBias = 1.2f;
+        [Range(0f, 4f)] public float normalBias = 1f;
         [Tooltip("Distance towards the light that still casts into a cascade.")]
         [Min(10f)] public float casterExtent = 250f;
         [Tooltip("View Frustum fits each cascade tightly around the camera frustum slice and renders every cascade every frame. Camera Centered fits cascades around the camera position on a coarse grid: camera rotation never changes them, and a cascade is only re-rendered when the camera crosses a grid cell or the scene, light or settings change.")]

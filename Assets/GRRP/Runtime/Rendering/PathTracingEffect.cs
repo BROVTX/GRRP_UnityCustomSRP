@@ -46,7 +46,6 @@ namespace GRRP
         int kTrace = -1;
         int kTraceRR = -1;
         int kTemporalAccumulate = -1;
-        int kHistoryFix = -1;
         int kAtrousFilter = -1;
         int kRemodulate = -1;
         bool m_CheckedShader;
@@ -112,7 +111,6 @@ namespace GRRP
                     RayTracingScene.TryFindKernel(m_Shader, "Trace", out kTrace);
                     RayTracingScene.TryFindKernel(m_Shader, "TraceRR", out kTraceRR);
                     TryFindComputeKernel(m_Shader, "TemporalAccumulate", out kTemporalAccumulate);
-                    TryFindComputeKernel(m_Shader, "HistoryFix", out kHistoryFix);
                     TryFindComputeKernel(m_Shader, "AtrousFilter", out kAtrousFilter);
                     TryFindComputeKernel(m_Shader, "Remodulate", out kRemodulate);
                 }
@@ -219,9 +217,8 @@ namespace GRRP
             bool needDoubleHistory = useTemporal || useStatic;
             int spatialIterations = denoiseActive && kAtrousFilter >= 0 ? Mathf.Clamp(settings.spatialIterations.value, 0, 8) : 0;
             int shadowIterations = sunShadowActive ? Mathf.Min(spatialIterations, Mathf.Max(0, settings.shadowFilterIterations.value)) : 0;
-            bool runHistoryFix = denoiseActive && useTemporal && settings.historyFix.value && kHistoryFix >= 0;
-            bool needSpatialBuffers = denoiseActive && (runHistoryFix || spatialIterations > 0);
-            bool needSpatialShadow = sunShadowActive && (runHistoryFix || shadowIterations > 0);
+            bool needSpatialBuffers = denoiseActive && spatialIterations > 0;
+            bool needSpatialShadow = sunShadowActive && shadowIterations > 0;
             bool needPrimaryBuffers = denoiseActive && !useGBufferPrimary;
             bool preTraceActive = useGBufferPrimary &&
                 settings.screenSpacePreTrace.value &&
@@ -457,7 +454,7 @@ namespace GRRP
                     cmd.SetComputeVectorParam(m_Shader, s_VoxelJitterDelta, new Vector4(
                         voxelJitterDeltaUV.x,
                         voxelJitterDeltaUV.y,
-                        Mathf.Max(1, settings.historyFixFrames.value),
+                        1f,
                         settings.fireflySuppression.value ? 1f : 0f));
                     cmd.SetComputeVectorParam(m_Shader, s_CameraDelta, new Vector4(
                         cameraDelta.x,
@@ -468,7 +465,7 @@ namespace GRRP
                         historyValid ? 1 : 0,
                         useTemporal ? 1 : 0,
                         stationaryStatic ? 1 : 0,
-                        runHistoryFix ? 1 : 0);
+                        0);
 
                     // Stage 2: Temporal Accumulation (pure history buffers, never overwritten by spatial passes).
                     Texture prevDiffTex = needDoubleHistory && m_DiffHistory[prevIndex] != null ? (Texture)m_DiffHistory[prevIndex] : Texture2D.blackTexture;
@@ -498,25 +495,7 @@ namespace GRRP
                     RenderTexture currentSpec = m_SpecHistory[curIndex];
                     RenderTexture currentShadow = sunShadowActive ? m_ShadowHistory[curIndex] : null;
 
-                    // Stage 3: Sparse Disocclusion Pre-Filter (History Fix) on low-history pixels.
-                    if (runHistoryFix)
-                    {
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_DiffIn, currentDiff);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_SpecIn, currentSpec);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_ShadowIn, sunShadowActive ? (Texture)currentShadow : Texture2D.blackTexture);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_MomentsIn, m_Moments[curIndex]);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_GuideCurr, m_TemporalGuide[curIndex]);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_DiffOut, m_SpatialDiff);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_SpecOut, m_SpatialSpec);
-                        cmd.SetComputeTextureParam(m_Shader, kHistoryFix, s_ShadowOut, sunShadowActive ? m_SpatialShadow : m_DummyRG);
-                        cmd.DispatchCompute(m_Shader, kHistoryFix, gx, gy, 1);
-                        currentDiff = m_SpatialDiff;
-                        currentSpec = m_SpatialSpec;
-                        if (sunShadowActive)
-                            currentShadow = m_SpatialShadow;
-                    }
-
-                    // Stage 4: Multi-Iteration Variance-Guided A-Trous Spatial Filter.
+                    // Stage 3: Multi-Iteration Variance-Guided A-Trous Spatial Filter.
                     // Direct sun shadow piggybacks ONLY on the first shadowIterations passes (zero extra dispatches).
                     if (spatialIterations > 0)
                     {
